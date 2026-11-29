@@ -29,7 +29,9 @@ typedef struct {
     unsigned filters; /* supported read selections; zero for an unfiltered journal */
     /* Optional zero-cJSON streaming read callback (preferred over read when set).
      * rows is already inside an open JSON array bounded to the remaining frame
-     * budget; emit at most request's limit flat document objects using mm_json. */
+     * budget with closing bytes reserved automatically; emit at most request's
+     * limit flat document objects using mm_json (e.g. mm_json_checkpoint_* or
+     * mm_json_try_row with extra_reserve = 0). */
     bool (*read_stream)(const struct cJSON *request, mm_json *rows, mm_action_output *err, void *);
 } mm_session_pipe;
 
