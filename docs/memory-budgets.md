@@ -12,7 +12,7 @@ Struct sizes below are measured on 64-bit host (`LP64`); 32-bit ESP32-S3 (`ILP32
 
 | API / Component | Struct `sizeof` (64-bit) | Heap / Buffer Placement | Internal DRAM Cost | Recommended Task Stack (Internal) |
 |---|---|---|---|---|
-| `mm_json` + `mm_action_stream_init` | `40 B` + `48 B` | Zero heap; caller scratch `128–256 B` (stack or PSRAM) | **0 B** heap | **+256–512 B** (no whole-reply stack buffer) |
+| `mm_json` + `mm_action_stream_init` (+ optional `mm_json_checkpoint`) | `40 B` + `48 B` (`+ 40 B` per checkpoint) | Zero heap; caller scratch `128–256 B` (stack or PSRAM) | **0 B** heap | **+256–512 B** (no whole-reply stack buffer) |
 | `mm_action_workspace` | `4,225 B` | Caller-owned (place in PSRAM) | **0 B** when PSRAM-placed | **~512 B** dispatch frame |
 | `mm_action_shell` | `10,776 B` | Caller-owned (place in PSRAM) | **0 B** when PSRAM-placed | **~1 KiB** |
 | `mm_device_session` | `12,456 B` | Caller-owned (place in PSRAM); outbound replies use `mm_json` (0 `cJSON` reply heap); inbound request `cJSON` parse is transient `<= 4 KiB` | Transient `~0.5–2 KiB` during request parse (0 if `cJSON_InitHooks` targets PSRAM) | **3–4 KiB** (plus Pipe callback stack) |

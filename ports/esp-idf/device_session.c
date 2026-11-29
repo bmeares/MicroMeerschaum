@@ -258,8 +258,9 @@ static bool catalog(mm_device_session *s, const cJSON *request, const char *id,
     if (!reply_begin(s, frame_out, j, id, true) ||
         !mm_json_object_begin(j) || !mm_json_key(j, "items") || !mm_json_array_begin(j))
         return fail(err, "Reply exceeds budget or unavailable.");
-    /* Reserve exact closing trailer bytes: ],"more":false}} = 16 bytes (15 for true). */
-    const size_t trailer = 16u;
+    /* Reserve extra trailer bytes for ,"more":false (13 B); the 3 closing
+     * container bytes (]}}) are accounted for automatically by j->depth. */
+    const size_t more_trailer = 13u;
     int count = 0;
     bool more = false;
     const mm_device_session_config *c = s->config;
@@ -268,17 +269,11 @@ static bool catalog(mm_device_session *s, const cJSON *request, const char *id,
         if (!allowed(c, p, MM_SESSION_DISCOVER)) continue;
         if (offset) { offset--; continue; }
         if (count == limit) { more = true; break; }
-        /* Snapshot buffer length and JSON state so an entry that exceeds the
-         * frame budget can be cleanly rolled back to set more=true. */
-        size_t saved_len = frame_out->len;
-        mm_json saved_j = *j;
-        bool ok = emit_catalog_item(j, c, p) && mm_json_remaining(j) >= trailer;
-        if (!ok) {
-            frame_out->len = saved_len;
-            frame_out->data[saved_len] = '\0';
-            frame_out->truncated = false;
-            frame_out->failed = false;
-            *j = saved_j;
+        mm_json_checkpoint cp;
+        if (!mm_json_checkpoint_save(j, &cp)) return fail(err, "Reply exceeds budget or unavailable.");
+        (void)emit_catalog_item(j, c, p);
+        if (!mm_json_checkpoint_commit(j, &cp, more_trailer)) {
+            if (j->failed) return fail(err, "Reply exceeds budget or unavailable.");
             if (!count) return fail(err, "Catalog entry exceeds frame limit.");
             more = true;
             break;

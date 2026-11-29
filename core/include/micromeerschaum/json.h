@@ -28,9 +28,37 @@ typedef struct {
     bool root_done;
     bool in_raw_string;
     bool failed;
+    bool overflowed;
 } mm_json;
 
+/* Snapshot of a buffered mm_json writer and its mm_action_output cursor.
+ * Valid only for buffered sinks (out->stream == false); supports nesting. */
+typedef struct {
+    const mm_json *owner;
+    size_t written;
+    size_t out_len;
+    uint32_t container_mask;
+    uint32_t non_empty_mask;
+    uint8_t depth;
+    bool expect_value;
+    bool root_done;
+    bool in_raw_string;
+    bool out_truncated;
+    bool out_failed;
+} mm_json_checkpoint;
+
 void mm_json_init(mm_json *w, mm_action_output *out, size_t max_bytes);
+
+/* Save/restore/commit speculative writes on a buffered mm_json writer.
+ * save() returns false without poisoning w if w is failed or streaming.
+ * commit() verifies balanced containers and checks remaining space against
+ * automatic closing bytes (depth + open raw string) plus extra_reserve:
+ * budget/buffer overflow rolls back cleanly and returns false; hard errors
+ * (NaN, invalid UTF-8, nesting/API misuse, unbalanced containers) leave
+ * w->failed set and return false. */
+bool mm_json_checkpoint_save(const mm_json *w, mm_json_checkpoint *cp);
+bool mm_json_checkpoint_rollback(mm_json *w, const mm_json_checkpoint *cp);
+bool mm_json_checkpoint_commit(mm_json *w, const mm_json_checkpoint *cp, size_t extra_reserve);
 
 bool mm_json_object_begin(mm_json *w);
 bool mm_json_object_end(mm_json *w);
@@ -59,6 +87,7 @@ bool mm_json_raw_string_end(mm_json *w);
 bool mm_json_time_us(mm_json *w, int64_t timestamp_us);
 bool mm_json_value(mm_json *w, const mm_value *value);
 bool mm_json_row(mm_json *w, const mm_row *row);
+bool mm_json_try_row(mm_json *w, const mm_row *row, size_t extra_reserve);
 
 /* Verify balanced containers and flush output if in streaming mode. */
 bool mm_json_finish(mm_json *w);
