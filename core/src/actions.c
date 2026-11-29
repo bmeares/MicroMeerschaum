@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "micromeerschaum/actions.h"
+#include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
 
 static bool space(char c) { return c == ' ' || c == '\t'; }
@@ -114,9 +116,59 @@ void mm_action_output_init(mm_action_output *out, char *data, size_t cap)
     if (out->capacity) data[0] = '\0';
 }
 
+void mm_action_stream_init(mm_action_output *out, char *data, size_t cap,
+                           mm_action_emit_fn emit, void *user)
+{
+    if (!out) return;
+    *out = (mm_action_output){
+        .data = data,
+        .capacity = data ? cap : 0,
+        .stream = true,
+        .emit = emit,
+        .user = user,
+    };
+    if (out->capacity) data[0] = '\0';
+}
+
 bool mm_action_write(mm_action_output *out, const char *data, size_t len)
 {
     if (!out || (!data && len) || out->failed || out->truncated) return false;
+    if (!len) return true;
+    if (out->stream) {
+        if (!out->emit) {
+            out->failed = true;
+            return false;
+        }
+        size_t limit = out->capacity > 1u ? out->capacity - 1u : 0u;
+        while (len) {
+            if (!limit) {
+                if (!out->emit(data, len, out->user)) {
+                    out->failed = true;
+                    return false;
+                }
+                return true;
+            }
+            size_t room = limit - out->len;
+            if (!room) {
+                if (!mm_action_flush(out)) return false;
+                room = limit;
+            }
+            if (out->len == 0u && len >= limit) {
+                if (!out->emit(data, len, out->user)) {
+                    out->failed = true;
+                    return false;
+                }
+                return true;
+            }
+            size_t n = len < room ? len : room;
+            memcpy(out->data + out->len, data, n);
+            out->len += n;
+            out->data[out->len] = '\0';
+            data += n;
+            len -= n;
+        }
+        return true;
+    }
     size_t room = out->capacity ? out->capacity - out->len - 1u : 0;
     size_t n = len < room ? len : room;
     if (n) {
@@ -131,6 +183,54 @@ bool mm_action_write(mm_action_output *out, const char *data, size_t len)
 bool mm_action_puts(mm_action_output *out, const char *s)
 {
     return s && mm_action_write(out, s, strlen(s));
+}
+
+bool mm_action_printf(mm_action_output *out, const char *fmt, ...)
+{
+    if (!out || !fmt || out->failed || out->truncated) return false;
+    char chunk[128];
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(chunk, sizeof chunk, fmt, args);
+    va_end(args);
+    if (n < 0) {
+        out->failed = true;
+        return false;
+    }
+    if ((size_t)n < sizeof chunk) return mm_action_write(out, chunk, (size_t)n);
+    if (out->stream && out->capacity > (size_t)n) {
+        if (!mm_action_flush(out)) return false;
+        va_start(args, fmt);
+        int m = vsnprintf(out->data, out->capacity, fmt, args);
+        va_end(args);
+        if (m < 0 || (size_t)m >= out->capacity) {
+            out->failed = true;
+            return false;
+        }
+        out->len = (size_t)m;
+        return true;
+    }
+    if (!out->stream && out->capacity > out->len + 1u) {
+        size_t room = out->capacity - out->len;
+        va_start(args, fmt);
+        int m = vsnprintf(out->data + out->len, room, fmt, args);
+        va_end(args);
+        if (m < 0) {
+            out->failed = true;
+            return false;
+        }
+        if ((size_t)m < room) {
+            out->len += (size_t)m;
+            return true;
+        }
+        out->len = out->capacity - 1u;
+        out->data[out->len] = '\0';
+        out->truncated = true;
+        return false;
+    }
+    /* Chunk exceeded both the 128 B stack buffer and scratch capacity. */
+    out->truncated = true;
+    return false;
 }
 
 bool mm_action_flush(mm_action_output *out)

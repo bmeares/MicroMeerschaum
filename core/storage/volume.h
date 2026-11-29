@@ -10,7 +10,7 @@ typedef struct { uint64_t first, last; } seq_range;
 typedef struct { seq_range range; size_t size; } segment;
 typedef struct mm_volume mm_volume;
 mm_journal_status mm_volume_open(mm_volume **out, const char *path, const mm_volume_options *opt,
-                                 bool create);
+                                 const mm_allocator *allocator, bool create);
 mm_journal_status mm_volume_repair(mm_volume *v);
 void mm_volume_close(mm_volume *v);
 size_t mm_volume_limit(const mm_volume *v);

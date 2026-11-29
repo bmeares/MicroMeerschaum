@@ -20,7 +20,7 @@ extern "C" {
 #define MM_PIPE_DATA_MAX_LIMIT 128u
 #endif
 #ifndef MM_VERSION_STRING
-#define MM_VERSION_STRING "0.2.1"
+#define MM_VERSION_STRING "0.3.0"
 #endif
 
 /* An explicitly published, already-open handle. The action reads connector,

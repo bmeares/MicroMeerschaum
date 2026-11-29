@@ -1,0 +1,1075 @@
+// SPDX-License-Identifier: Apache-2.0
+#define _POSIX_C_SOURCE 200809L
+#include "multi.h"
+#include "../src/le.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define MULTI_PATH_MAX 320u
+#define META_FILE "mm_multi.meta"
+#define META_TMP  "mm_multi.meta.tmp"
+#define META_SIZE 44u
+#define LOSS_FRAME (MM_RECORD_HEADER_SIZE + MM_LOSS_SIZE)
+
+typedef struct {
+    uint64_t segment_first;
+    long offset;
+    uint64_t passed_seq;
+} read_cursor;
+
+typedef struct {
+    char *dir;
+    size_t segment_bytes;
+    uint8_t min_free_percent;
+    bool reclaim_confirmed;
+    bool expected;
+    bool mounted;
+    uint64_t card_id;
+    mm_free_space_fn free_space;
+    void *ctx;
+    read_cursor cursor;
+} medium_state;
+
+struct mm_multi {
+    mm_journal_config config;
+    char key[MM_KEY_MAX];
+    const mm_allocator *alloc;
+    medium_state media[MM_MULTI_MAX_MEDIA];
+    size_t medium_count;
+    size_t active;
+    size_t last_read_medium;
+
+    const mm_meta_store *meta;
+    char *meta_dir;
+    uint64_t local_floor, local_boot, local_sd_bad, local_acked;
+
+    uint32_t failover_threshold;
+    uint32_t skip_waits;
+    bool emit_gap_loss;
+
+    bool primary_held_off;
+    bool primary_ejected;
+    uint32_t primary_failures;
+    uint64_t primary_through;
+
+    FILE *seg_file;
+    uint64_t seg_first;
+    size_t seg_size;
+    uint64_t seg_next;
+
+    uint32_t boot;
+    uint64_t next_seq;
+    uint64_t floor_wanted;
+    uint64_t high;
+    uint64_t confirmed;
+    uint64_t retired_segments;
+    uint64_t write_errors;
+    uint64_t skipped_seqs;
+    uint32_t recovered_tail;
+
+    uint64_t skip_waiting_from;
+    uint32_t skip_wait_count;
+
+    uint64_t last_evict_seq;
+    uint64_t last_evict_first;
+    uint64_t last_evict_last;
+    uint64_t pending_evict_last;
+
+    mm_journal_barrier barrier;
+    void *barrier_ctx;
+};
+
+uint64_t mm_card_id(int mfg_id, uint32_t serial, int date)
+{
+    return (UINT64_C(1) << 63) |
+           ((uint64_t)(mfg_id & 0xFF) << 44) |
+           ((uint64_t)(date & 0xFFF) << 32) |
+           (uint64_t)serial;
+}
+
+static bool parse_seg_name(const char *name, uint64_t *first_seq)
+{
+    if (!name || strlen(name) != 20u || strcmp(name + 16, ".mms") != 0) return false;
+    uint64_t v = 0;
+    for (size_t i = 0; i < 16u; i++) {
+        char c = name[i];
+        uint64_t d;
+        if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
+        else return false;
+        v = (v << 4) | d;
+    }
+    if (!v) return false;
+    *first_seq = v;
+    return true;
+}
+
+static bool format_seg_path(char out[MULTI_PATH_MAX], const char *dir, uint64_t first_seq)
+{
+    int n = snprintf(out, MULTI_PATH_MAX, "%s/%016" PRIx64 ".mms", dir, first_seq);
+    return n > 0 && (size_t)n < MULTI_PATH_MAX;
+}
+
+static int sync_fd(mm_multi *m, int fd)
+{
+    int rc;
+    do {
+        rc = m->barrier ? m->barrier(fd, m->barrier_ctx) : fsync(fd);
+    } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+static void forget_cursors(mm_multi *m)
+{
+    for (size_t i = 0; i < m->medium_count; i++) {
+        m->media[i].cursor = (read_cursor){0};
+    }
+}
+
+static void close_open_segment(mm_multi *m)
+{
+    if (m->seg_file) {
+        fclose(m->seg_file);
+        m->seg_file = NULL;
+    }
+    m->seg_first = 0;
+    m->seg_size = 0;
+    m->seg_next = 0;
+}
+
+static bool load_local_meta(mm_multi *m)
+{
+    if (!m->meta_dir) return false;
+    char path[MULTI_PATH_MAX];
+    int n = snprintf(path, sizeof path, "%s/%s", m->meta_dir, META_FILE);
+    if (n <= 0 || (size_t)n >= sizeof path) return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    uint8_t buf[META_SIZE];
+    bool ok = fread(buf, 1u, sizeof buf, f) == sizeof buf &&
+              memcmp(buf, "MMMT\x01\0\0\0", 8u) == 0 &&
+              mm_get32(buf + 40) == mm_crc32(0u, buf, 40u);
+    fclose(f);
+    if (!ok) return false;
+    m->local_floor = mm_get64(buf + 8);
+    m->local_boot = mm_get64(buf + 16);
+    m->local_sd_bad = mm_get64(buf + 24);
+    m->local_acked = mm_get64(buf + 32);
+    return true;
+}
+
+static bool save_local_meta(mm_multi *m)
+{
+    if (!m->meta_dir) return false;
+    char tmp[MULTI_PATH_MAX], dst[MULTI_PATH_MAX];
+    int a = snprintf(tmp, sizeof tmp, "%s/%s", m->meta_dir, META_TMP);
+    int b = snprintf(dst, sizeof dst, "%s/%s", m->meta_dir, META_FILE);
+    if (a <= 0 || (size_t)a >= sizeof tmp || b <= 0 || (size_t)b >= sizeof dst) return false;
+    uint8_t buf[META_SIZE] = {'M','M','M','T',1,0,0,0};
+    mm_put64(buf + 8, m->local_floor);
+    mm_put64(buf + 16, m->local_boot);
+    mm_put64(buf + 24, m->local_sd_bad);
+    mm_put64(buf + 32, m->local_acked);
+    mm_put32(buf + 40, mm_crc32(0u, buf, 40u));
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return false;
+    bool ok = fwrite(buf, 1u, sizeof buf, f) == sizeof buf && fflush(f) == 0 &&
+              fsync(fileno(f)) == 0;
+    if (fclose(f) != 0) ok = false;
+    if (ok && rename(tmp, dst) != 0) ok = false;
+    return ok;
+}
+
+static uint64_t meta_get(mm_multi *m, const char *key, uint64_t fallback)
+{
+    uint64_t v = fallback;
+    if (m->meta && m->meta->get_u64) {
+        if (m->meta->get_u64(m->meta->ctx, key, &v)) return v;
+        return fallback;
+    }
+    if (!strcmp(key, "floor")) return m->local_floor ? m->local_floor : fallback;
+    if (!strcmp(key, "boot")) return m->local_boot ? m->local_boot : fallback;
+    if (!strcmp(key, "sd_bad")) return m->local_sd_bad;
+    if (!strcmp(key, "acked")) return m->local_acked;
+    return fallback;
+}
+
+static bool meta_set(mm_multi *m, const char *key, uint64_t value)
+{
+    if (m->meta && m->meta->set_u64)
+        return m->meta->set_u64(m->meta->ctx, key, value);
+    if (!strcmp(key, "floor")) m->local_floor = value;
+    else if (!strcmp(key, "boot")) m->local_boot = value;
+    else if (!strcmp(key, "sd_bad")) m->local_sd_bad = value;
+    else if (!strcmp(key, "acked")) m->local_acked = value;
+    return save_local_meta(m);
+}
+
+static bool meta_erase(mm_multi *m, const char *key)
+{
+    if (m->meta && m->meta->erase)
+        return m->meta->erase(m->meta->ctx, key);
+    bool had = false;
+    if (!strcmp(key, "sd_bad")) { had = m->local_sd_bad != 0; m->local_sd_bad = 0; }
+    else if (!strcmp(key, "floor")) { had = m->local_floor != 0; m->local_floor = 0; }
+    else if (!strcmp(key, "boot")) { had = m->local_boot != 0; m->local_boot = 0; }
+    else if (!strcmp(key, "acked")) { had = m->local_acked != 0; m->local_acked = 0; }
+    save_local_meta(m);
+    return had;
+}
+
+/* Streaming segment scanner: validates header and every record CRC using only
+ * a 256-byte stack chunk buffer (0 bytes heap, no 1 MiB segment cache). */
+typedef struct {
+    size_t header_size;
+    size_t frontier;
+    size_t file_size;
+    uint64_t first_seq;
+    uint64_t last_seq;
+    uint64_t records;
+    uint32_t max_boot;
+    uint64_t evict_seq;
+    uint64_t evict_first;
+    uint64_t evict_last;
+} stream_scan;
+
+static bool scan_segment_file(const char *path, const char *expect_key, size_t expect_key_len,
+                              stream_scan *out)
+{
+    *out = (stream_scan){0};
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || st.st_size < 0) { fclose(f); return false; }
+    out->file_size = (size_t)st.st_size;
+
+    uint8_t head[MM_SEGMENT_HEADER_MAX];
+    size_t got = fread(head, 1u, sizeof head, f);
+    mm_scan seg;
+    if (mm_segment_scan(head, got, &seg) != MM_OK) { fclose(f); return false; }
+    if (expect_key && (seg.key_len != expect_key_len || memcmp(seg.key, expect_key, expect_key_len) != 0)) {
+        fclose(f);
+        return false;
+    }
+    out->header_size = seg.header_size;
+    out->frontier = seg.header_size;
+    out->first_seq = seg.first_seq;
+    out->max_boot = seg.boot;
+
+    if (fseek(f, (long)seg.header_size, SEEK_SET) != 0) { fclose(f); return false; }
+    uint64_t expected_seq = seg.first_seq;
+    for (;;) {
+        uint8_t rh[MM_RECORD_HEADER_SIZE];
+        if (fread(rh, 1u, sizeof rh, f) != sizeof rh) break;
+        if (rh[0] != 'M' || rh[1] != 'R' || rh[2] != MM_WIRE_VERSION) break;
+        if (rh[3] != MM_KIND_DATA && rh[3] != MM_KIND_LOSS) break;
+        uint32_t plen = mm_get32(rh + 4);
+        uint64_t seq = mm_get64(rh + 8);
+        uint32_t boot = mm_get32(rh + 24);
+        uint32_t want_crc = mm_get32(rh + 28);
+        if (plen > MM_RECORD_MAX_PAYLOAD || seq != expected_seq) break;
+
+        uint32_t crc = mm_crc32(0u, rh, 28u);
+        uint8_t chunk[256];
+        uint8_t loss_payload[MM_LOSS_SIZE];
+        size_t rem = plen;
+        size_t off = 0;
+        bool read_ok = true;
+        while (rem) {
+            size_t take = rem < sizeof chunk ? rem : sizeof chunk;
+            if (fread(chunk, 1u, take, f) != take) { read_ok = false; break; }
+            crc = mm_crc32(crc, chunk, take);
+            if (rh[3] == MM_KIND_LOSS && plen == MM_LOSS_SIZE && off + take <= MM_LOSS_SIZE)
+                memcpy(loss_payload + off, chunk, take);
+            off += take;
+            rem -= take;
+        }
+        if (!read_ok || crc != want_crc) break;
+        if (rh[3] == MM_KIND_LOSS) {
+            mm_loss loss;
+            if (plen == MM_LOSS_SIZE && mm_loss_decode(loss_payload, plen, seq, &loss) == MM_OK &&
+                loss.kind == MM_LOSS_EVICTED) {
+                out->evict_seq = seq;
+                out->evict_first = loss.first;
+                out->evict_last = loss.last;
+            }
+        }
+        out->records++;
+        out->last_seq = seq;
+        if (boot > out->max_boot) out->max_boot = boot;
+        out->frontier += MM_RECORD_HEADER_SIZE + (size_t)plen;
+        if (expected_seq == UINT64_MAX) break;
+        expected_seq++;
+    }
+    fclose(f);
+    return true;
+}
+
+static bool find_extreme_segment(const char *dir, bool newest, uint64_t *first_seq)
+{
+    if (!dir) return false;
+    DIR *d = opendir(dir);
+    if (!d) return false;
+    bool found = false;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        uint64_t seq = 0;
+        if (parse_seg_name(e->d_name, &seq) &&
+            (!found || (newest ? seq > *first_seq : seq < *first_seq))) {
+            *first_seq = seq;
+            found = true;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static uint64_t free_percent(const medium_state *med)
+{
+    if (!med->free_space) return 100u;
+    uint64_t total = 0, free_bytes = 0;
+    if (!med->free_space(med->ctx, &total, &free_bytes) || !total) return 100u;
+    return (free_bytes * 100u) / total;
+}
+
+static void retire_oldest(mm_multi *m)
+{
+    medium_state *med = &m->media[m->active];
+    if (!med->mounted || !med->min_free_percent || !med->free_space) return;
+    uint64_t oldest = 0, newest = 0;
+    while (free_percent(med) < med->min_free_percent &&
+           find_extreme_segment(med->dir, false, &oldest) &&
+           find_extreme_segment(med->dir, true, &newest) &&
+           oldest != newest) {
+        char path[MULTI_PATH_MAX];
+        if (!format_seg_path(path, med->dir, oldest)) break;
+        stream_scan sc;
+        uint64_t retired_last = oldest;
+        if (scan_segment_file(path, m->key, m->config.stream.key_len, &sc) && sc.records > 0)
+            retired_last = sc.last_seq;
+        if (remove(path) != 0) break;
+        m->retired_segments++;
+        forget_cursors(m);
+        if (retired_last > m->confirmed && retired_last > m->pending_evict_last)
+            m->pending_evict_last = retired_last;
+    }
+}
+
+static bool open_new_segment(mm_multi *m, uint64_t first_seq, uint32_t boot)
+{
+    close_open_segment(m);
+    retire_oldest(m);
+    medium_state *med = &m->media[m->active];
+    if (!med->mounted || !med->dir) return false;
+    char path[MULTI_PATH_MAX];
+    if (!format_seg_path(path, med->dir, first_seq)) return false;
+    forget_cursors(m);
+    uint8_t header[MM_SEGMENT_HEADER_MAX];
+    size_t hlen = mm_segment_header(header, sizeof header, m->key, m->config.stream.key_len,
+                                    first_seq, boot);
+    if (!hlen) return false;
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    if (fwrite(header, 1u, hlen, f) != hlen || fflush(f) != 0 || sync_fd(m, fileno(f)) < 0) {
+        fclose(f);
+        return false;
+    }
+    m->seg_file = f;
+    m->seg_first = first_seq;
+    m->seg_size = hlen;
+    m->seg_next = first_seq;
+    return true;
+}
+
+static void switch_to_fallback(mm_multi *m)
+{
+    close_open_segment(m);
+    m->primary_through = m->high;
+    m->active = 1u;
+    forget_cursors(m);
+}
+
+static void handle_write_failure(mm_multi *m)
+{
+    m->write_errors++;
+    close_open_segment(m);
+    if (m->active != 0u || m->medium_count < 2u || !m->media[1].mounted) return;
+    if (++m->primary_failures < m->failover_threshold) return;
+    if (m->media[0].card_id) meta_set(m, "sd_bad", m->media[0].card_id);
+    m->primary_held_off = true;
+    m->primary_failures = 0;
+    switch_to_fallback(m);
+}
+
+static mm_journal_status write_run_internal(mm_multi *m, const uint8_t *records, size_t len,
+                                            uint64_t first_seq, uint64_t last_seq, uint32_t boot)
+{
+    if (!records || !len || !first_seq || last_seq < first_seq) return MM_JOURNAL_INVALID;
+    medium_state *med = &m->media[m->active];
+    if (!med->mounted) return MM_JOURNAL_IO;
+
+    /* Split onto a fresh segment if size limit exceeded or sequence jumped. */
+    if (m->seg_file && (m->seg_size + len > med->segment_bytes || first_seq != m->seg_next))
+        close_open_segment(m);
+    if (!m->seg_file && !open_new_segment(m, first_seq, boot)) {
+        handle_write_failure(m);
+        return MM_JOURNAL_IO;
+    }
+    if (fwrite(records, 1u, len, m->seg_file) != len ||
+        fflush(m->seg_file) != 0 ||
+        sync_fd(m, fileno(m->seg_file)) < 0) {
+        handle_write_failure(m);
+        return MM_JOURNAL_IO;
+    }
+    m->primary_failures = 0;
+    m->seg_size += len;
+    m->seg_next = last_seq + 1u;
+    if (last_seq > m->high) m->high = last_seq;
+    if (last_seq + 1u > m->next_seq) m->next_seq = last_seq + 1u;
+    uint64_t persisted_floor = m->next_seq > m->floor_wanted ? m->next_seq : m->floor_wanted;
+    meta_set(m, "floor", persisted_floor);
+    return MM_JOURNAL_OK;
+}
+
+static mm_journal_status emit_eviction_record(mm_multi *m, uint64_t evict_first, uint64_t evict_last,
+                                              uint64_t *seq_out)
+{
+    if (m->next_seq < m->floor_wanted) m->next_seq = m->floor_wanted;
+    if (m->next_seq <= evict_last) m->next_seq = evict_last + 1u;
+    uint64_t seq = m->next_seq;
+    uint8_t frame[LOSS_FRAME];
+    mm_loss loss = {MM_LOSS_EVICTED, evict_first, evict_last};
+    if (mm_loss_encode(frame + MM_RECORD_HEADER_SIZE, &loss, seq) != MM_OK)
+        return MM_JOURNAL_INVALID;
+    if (mm_record_header(frame, MM_KIND_LOSS, seq, 0u, m->boot,
+                         frame + MM_RECORD_HEADER_SIZE, MM_LOSS_SIZE) != MM_OK)
+        return MM_JOURNAL_INVALID;
+    mm_journal_status st = write_run_internal(m, frame, sizeof frame, seq, seq, m->boot);
+    if (st != MM_JOURNAL_OK) return st;
+    m->last_evict_seq = seq;
+    m->last_evict_first = evict_first;
+    m->last_evict_last = evict_last;
+    if (seq_out) *seq_out = seq;
+    return MM_JOURNAL_OK;
+}
+
+static void maybe_flush_pending_eviction(mm_multi *m)
+{
+    if (!m->emit_gap_loss || m->pending_evict_last == 0u) return;
+    if (m->pending_evict_last <= m->confirmed) {
+        m->pending_evict_last = 0u;
+        return;
+    }
+    uint64_t first = m->confirmed + 1u;
+    uint64_t last = m->pending_evict_last;
+    if (emit_eviction_record(m, first, last, NULL) == MM_JOURNAL_OK)
+        m->pending_evict_last = 0u;
+}
+
+mm_journal_status mm_multi_append_encoded(mm_multi *m, const uint8_t *records, size_t len,
+                                          uint64_t first_seq, uint64_t last_seq, uint32_t boot)
+{
+    if (!m) return MM_JOURNAL_INVALID;
+    mm_journal_status st = write_run_internal(m, records, len, first_seq, last_seq, boot);
+    if (st == MM_JOURNAL_OK) maybe_flush_pending_eviction(m);
+    return st;
+}
+
+mm_journal_status mm_multi_append_group(mm_multi *m, const mm_sample *rows, size_t count,
+                                        uint64_t *first_seq)
+{
+    if (!m || !first_seq || (!rows && count)) return MM_JOURNAL_INVALID;
+    *first_seq = 0;
+    if (!count) return MM_JOURNAL_OK;
+    if (m->next_seq < m->floor_wanted) m->next_seq = m->floor_wanted;
+    if (count > UINT64_MAX - m->next_seq) return MM_JOURNAL_FULL;
+
+    size_t total = 0;
+    size_t limit = m->media[m->active].segment_bytes - (28u + m->config.stream.key_len);
+    for (size_t i = 0; i < count; i++) {
+        if ((!rows[i].payload && rows[i].len) || rows[i].len > MM_RECORD_MAX_PAYLOAD)
+            return MM_JOURNAL_INVALID;
+        size_t n = MM_RECORD_HEADER_SIZE + (size_t)rows[i].len;
+        if (n > limit - total) return MM_JOURNAL_TOO_SMALL;
+        total += n;
+    }
+    uint8_t *buf = mm_alloc(m->alloc, total);
+    if (!buf) return MM_JOURNAL_NOMEM;
+    uint64_t first = m->next_seq;
+    size_t off = 0;
+    mm_journal_status st = MM_JOURNAL_OK;
+    for (size_t i = 0; i < count; i++) {
+        const mm_sample *r = &rows[i];
+        uint32_t b = r->boot ? r->boot : m->boot;
+        if (mm_record_header(buf + off, r->kind, first + i, r->mono_us, b,
+                             r->payload, r->len) != MM_OK) {
+            st = MM_JOURNAL_INVALID;
+            break;
+        }
+        off += MM_RECORD_HEADER_SIZE;
+        if (r->len) memcpy(buf + off, r->payload, r->len);
+        off += r->len;
+    }
+    if (st == MM_JOURNAL_OK) {
+        uint32_t b0 = rows[0].boot ? rows[0].boot : m->boot;
+        st = write_run_internal(m, buf, total, first, first + count - 1u, b0);
+    }
+    mm_free(m->alloc, buf);
+    if (st == MM_JOURNAL_OK) {
+        *first_seq = first;
+        maybe_flush_pending_eviction(m);
+    }
+    return st;
+}
+
+/* Locate newest segment <= from and oldest segment > from in a directory. */
+static bool find_around(const char *dir, uint64_t from, uint64_t *before, uint64_t *after)
+{
+    *before = 0;
+    *after = 0;
+    DIR *d = opendir(dir);
+    if (!d) return false;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        uint64_t seq = 0;
+        if (!parse_seg_name(e->d_name, &seq)) continue;
+        if (seq <= from) {
+            if (seq > *before) *before = seq;
+        } else if (*after == 0 || seq < *after) {
+            *after = seq;
+        }
+    }
+    closedir(d);
+    return true;
+}
+
+/* Seek inside one open segment file to the first record with seq >= target.
+ * Returns MM_JOURNAL_OK if found (setting *found_seq and optionally reading the
+ * full frame into out/cap), MM_JOURNAL_NOT_FOUND if segment ends before target. */
+static mm_journal_status seek_record(FILE *f, read_cursor *cur, uint64_t seg_first,
+                                     uint64_t target, uint64_t *found_seq,
+                                     uint8_t *out, size_t cap, size_t *used, bool *io_err)
+{
+    long pos = 0;
+    uint64_t passed = 0;
+    if (cur->segment_first == seg_first && target >= cur->passed_seq && cur->offset > 0) {
+        pos = cur->offset;
+        passed = cur->passed_seq;
+    } else {
+        uint8_t head[MM_SEGMENT_HEADER_MAX];
+        size_t n = fread(head, 1u, sizeof head, f);
+        mm_scan sc;
+        if (mm_segment_scan(head, n, &sc) != MM_OK) {
+            if (ferror(f)) *io_err = true;
+            return MM_JOURNAL_NOT_FOUND;
+        }
+        pos = (long)sc.header_size;
+        passed = 0;
+    }
+    if (fseek(f, pos, SEEK_SET) != 0) { *io_err = true; return MM_JOURNAL_IO; }
+
+    for (;;) {
+        long rec_start = ftell(f);
+        uint8_t rh[MM_RECORD_HEADER_SIZE];
+        if (fread(rh, 1u, sizeof rh, f) != sizeof rh) {
+            if (ferror(f)) *io_err = true;
+            cur->segment_first = seg_first;
+            cur->offset = rec_start > 0 ? rec_start : pos;
+            cur->passed_seq = passed;
+            return MM_JOURNAL_NOT_FOUND;
+        }
+        if (rh[0] != 'M' || rh[1] != 'R' || rh[2] != MM_WIRE_VERSION)
+            return MM_JOURNAL_NOT_FOUND;
+        uint32_t plen = mm_get32(rh + 4);
+        uint64_t seq = mm_get64(rh + 8);
+        if (plen > MM_RECORD_MAX_PAYLOAD || !seq) return MM_JOURNAL_NOT_FOUND;
+        if (seq < target) {
+            if (fseek(f, (long)plen, SEEK_CUR) != 0) { *io_err = true; return MM_JOURNAL_IO; }
+            pos = ftell(f);
+            passed = seq + 1u;
+            continue;
+        }
+        /* Found first record with seq >= target. */
+        *found_seq = seq;
+        size_t total = MM_RECORD_HEADER_SIZE + (size_t)plen;
+        if (!out) {
+            /* Probe only: keep cursor positioned right BEFORE this record. */
+            cur->segment_first = seg_first;
+            cur->offset = rec_start;
+            cur->passed_seq = seq;
+            if (used) *used = total;
+            return MM_JOURNAL_OK;
+        }
+        if (used) *used = total;
+        if (cap < total) {
+            cur->segment_first = seg_first;
+            cur->offset = rec_start;
+            cur->passed_seq = seq;
+            return MM_JOURNAL_TOO_SMALL;
+        }
+        memcpy(out, rh, sizeof rh);
+        if (plen && fread(out + sizeof rh, 1u, plen, f) != plen) {
+            if (ferror(f)) *io_err = true;
+            return MM_JOURNAL_NOT_FOUND;
+        }
+        mm_record dec;
+        size_t consumed = 0;
+        if (mm_record_decode(out, total, &dec, &consumed) != MM_OK || consumed != total)
+            return MM_JOURNAL_NOT_FOUND;
+        cur->segment_first = seg_first;
+        cur->offset = ftell(f);
+        cur->passed_seq = seq + 1u;
+        return MM_JOURNAL_OK;
+    }
+}
+
+static bool medium_readable_for(const mm_multi *m, size_t idx, uint64_t seq, bool *missing_expected)
+{
+    const medium_state *med = &m->media[idx];
+    if (idx == 0u && seq > m->primary_through) return false;
+    if (!med->mounted || !med->dir) {
+        if (idx == 0u && med->expected && !m->primary_ejected) *missing_expected = true;
+        return false;
+    }
+    return true;
+}
+
+mm_journal_status mm_multi_read(mm_multi *m, uint64_t seq, uint8_t *out, size_t cap, size_t *used)
+{
+    if (!m || !seq || !used || (!out && cap)) return MM_JOURNAL_INVALID;
+    *used = 0;
+    if (seq > m->high) return MM_JOURNAL_NOT_FOUND;
+    bool missing = false;
+    for (size_t k = 0; k < m->medium_count; k++) {
+        size_t idx = (m->last_read_medium + k) % m->medium_count;
+        if (!medium_readable_for(m, idx, seq, &missing)) continue;
+        medium_state *med = &m->media[idx];
+        uint64_t before = 0, after = 0;
+        if (!find_around(med->dir, seq, &before, &after) || !before) continue;
+        char path[MULTI_PATH_MAX];
+        if (!format_seg_path(path, med->dir, before)) continue;
+        FILE *f = fopen(path, "rb");
+        if (!f) continue;
+        uint64_t found = 0;
+        bool io_err = false;
+        size_t need = 0;
+        mm_journal_status st = seek_record(f, &med->cursor, before, seq, &found, out, cap, &need, &io_err);
+        fclose(f);
+        if (st == MM_JOURNAL_OK && found == seq) {
+            *used = need;
+            m->last_read_medium = idx;
+            return MM_JOURNAL_OK;
+        }
+        if (st == MM_JOURNAL_TOO_SMALL && found == seq) {
+            *used = need;
+            return MM_JOURNAL_TOO_SMALL;
+        }
+    }
+    return MM_JOURNAL_NOT_FOUND;
+}
+
+static mm_journal_status probe_next(mm_multi *m, uint64_t from, uint64_t *seq_out, bool allow_evict_emit)
+{
+    if (!m || !from || !seq_out) return MM_JOURNAL_INVALID;
+    *seq_out = 0;
+    if (from > m->high) return MM_JOURNAL_NOT_FOUND;
+
+    uint64_t lowest = UINT64_MAX;
+    bool err = false;
+    for (size_t k = 0; k < m->medium_count; k++) {
+        size_t idx = (m->last_read_medium + k) % m->medium_count;
+        bool missing = false;
+        if (!medium_readable_for(m, idx, from, &missing)) {
+            if (missing) err = true;
+            continue;
+        }
+        medium_state *med = &m->media[idx];
+        uint64_t before = 0, after = 0;
+        if (!find_around(med->dir, from, &before, &after)) {
+            err = true;
+            continue;
+        }
+        if (after && after < lowest) lowest = after;
+        if (!before) continue;
+        char path[MULTI_PATH_MAX];
+        if (!format_seg_path(path, med->dir, before)) continue;
+        FILE *f = fopen(path, "rb");
+        if (!f) { err = true; continue; }
+        uint64_t found = 0;
+        bool io_err = false;
+        mm_journal_status st = seek_record(f, &med->cursor, before, from, &found, NULL, 0, NULL, &io_err);
+        fclose(f);
+        if (io_err) err = true;
+        if (st == MM_JOURNAL_OK && found == from) {
+            m->last_read_medium = idx;
+            m->skip_wait_count = 0;
+            *seq_out = from;
+            return MM_JOURNAL_OK;
+        }
+        if (st == MM_JOURNAL_OK && found > from && found < lowest) lowest = found;
+    }
+
+    if (lowest == UINT64_MAX) return MM_JOURNAL_NOT_FOUND;
+
+    /* Missing `from` while `lowest` exists: hold back skipping on unreadable/missing medium. */
+    if (err) {
+        if (m->skip_waiting_from == from) m->skip_wait_count++;
+        else { m->skip_waiting_from = from; m->skip_wait_count = 1u; }
+        if (m->skip_wait_count < m->skip_waits) return MM_JOURNAL_BUSY;
+    }
+    m->skip_wait_count = 0;
+    m->skipped_seqs += (lowest - from);
+
+    if (allow_evict_emit && m->emit_gap_loss) {
+        if (m->last_evict_seq && m->last_evict_first <= from && from <= m->last_evict_last) {
+            *seq_out = m->last_evict_seq;
+            return MM_JOURNAL_OK;
+        }
+        uint64_t ev_seq = 0;
+        if (emit_eviction_record(m, from, lowest - 1u, &ev_seq) == MM_JOURNAL_OK) {
+            *seq_out = ev_seq;
+            return MM_JOURNAL_OK;
+        }
+    }
+    *seq_out = lowest;
+    return MM_JOURNAL_OK;
+}
+
+mm_journal_status mm_multi_next(mm_multi *m, uint64_t from, uint64_t *seq)
+{
+    return probe_next(m, from, seq, false);
+}
+
+mm_journal_status mm_multi_delivery_start(mm_multi *m, uint64_t from, uint64_t *seq)
+{
+    return probe_next(m, from, seq, true);
+}
+
+mm_journal_status mm_multi_confirm(mm_multi *m, const mm_receipt *receipt)
+{
+    if (!m || !receipt) return MM_JOURNAL_INVALID;
+    const mm_journal_config *c = &m->config;
+    if (receipt->role != c->role || receipt->issuer != c->issuer ||
+        receipt->destination != c->destination || !mm_stream_equal(&receipt->stream, &c->stream))
+        return MM_JOURNAL_CONFLICT;
+    uint64_t through = receipt->through;
+    if (through > m->high) return MM_JOURNAL_INVALID;
+    if (through <= m->confirmed) return MM_JOURNAL_OK;
+    if (!meta_set(m, "acked", through)) return MM_JOURNAL_IO;
+    m->confirmed = through;
+    return MM_JOURNAL_OK;
+}
+
+mm_journal_status mm_multi_confirm_custody(mm_multi *m, uint64_t authenticated_custodian,
+                                           const mm_receipt *receipt)
+{
+    if (!m || !receipt || !authenticated_custodian) return MM_JOURNAL_INVALID;
+    const mm_journal_config *c = &m->config;
+    if (receipt->role != MM_CUSTODY || receipt->issuer != authenticated_custodian ||
+        receipt->destination != c->destination || !mm_stream_equal(&receipt->stream, &c->stream))
+        return MM_JOURNAL_CONFLICT;
+    uint64_t through = receipt->through;
+    if (through > m->high) return MM_JOURNAL_INVALID;
+    if (through <= m->confirmed) return MM_JOURNAL_OK;
+    if (!meta_set(m, "acked", through)) return MM_JOURNAL_IO;
+    m->confirmed = through;
+    return MM_JOURNAL_OK;
+}
+
+mm_journal_status mm_multi_reclaim(mm_multi *m)
+{
+    if (!m) return MM_JOURNAL_INVALID;
+    for (size_t i = 0; i < m->medium_count; i++) {
+        medium_state *med = &m->media[i];
+        if (!med->mounted || !med->dir || !med->reclaim_confirmed) continue;
+        DIR *d = opendir(med->dir);
+        if (!d) continue;
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            uint64_t first = 0;
+            if (!parse_seg_name(e->d_name, &first) || first > m->confirmed) continue;
+            if (i == m->active && m->seg_file && first == m->seg_first) continue;
+            char path[MULTI_PATH_MAX];
+            if (!format_seg_path(path, med->dir, first)) continue;
+            stream_scan sc;
+            if (scan_segment_file(path, m->key, m->config.stream.key_len, &sc) &&
+                sc.records > 0 && sc.last_seq <= m->confirmed) {
+                remove(path);
+                forget_cursors(m);
+            }
+        }
+        closedir(d);
+    }
+    return MM_JOURNAL_OK;
+}
+
+mm_journal_status mm_multi_raise_floor(mm_multi *m, uint64_t floor)
+{
+    if (!m || !floor) return MM_JOURNAL_INVALID;
+    if (floor > m->floor_wanted) m->floor_wanted = floor;
+    if (floor > m->next_seq) {
+        m->next_seq = floor;
+        if (!meta_set(m, "floor", floor)) return MM_JOURNAL_IO;
+    }
+    return MM_JOURNAL_OK;
+}
+
+mm_eject_result mm_multi_eject_primary(mm_multi *m, bool force, uint64_t *unacked_out)
+{
+    if (unacked_out) *unacked_out = 0;
+    if (!m || m->medium_count == 0u || !m->media[0].mounted) return MM_EJECT_NO_CARD;
+    if (m->active == 0u && (m->medium_count < 2u || !m->media[1].mounted))
+        return MM_EJECT_NO_FALLBACK;
+    if (m->active == 0u) {
+        switch_to_fallback(m);
+        m->primary_failures = 0;
+    }
+    uint64_t unacked = m->primary_through > m->confirmed ? m->primary_through - m->confirmed : 0u;
+    if (unacked_out) *unacked_out = unacked;
+    if (unacked > 0u && !force) return MM_EJECT_UNACKED;
+    forget_cursors(m);
+    m->media[0].mounted = false;
+    m->media[0].card_id = 0;
+    mm_free(m->alloc, m->media[0].dir);
+    m->media[0].dir = NULL;
+    m->primary_ejected = true;
+    m->primary_held_off = false;
+    return MM_EJECT_EJECTED;
+}
+
+mm_mount_result mm_multi_mount_primary(mm_multi *m, const char *dir, uint64_t card_id,
+                                       mm_free_space_fn free_space, void *free_ctx)
+{
+    if (!m || m->medium_count == 0u || !m->media[0].expected || !dir)
+        return MM_MOUNT_NO_SLOT;
+    char *copy = mm_strdup(m->alloc, dir);
+    if (!copy) return MM_MOUNT_NO_SLOT;
+    mm_free(m->alloc, m->media[0].dir);
+    m->media[0].dir = copy;
+    m->media[0].mounted = true;
+    m->media[0].card_id = card_id;
+    m->media[0].free_space = free_space;
+    m->media[0].ctx = free_ctx;
+    m->primary_ejected = false;
+    forget_cursors(m);
+
+    uint64_t bad = meta_get(m, "sd_bad", 0u);
+    if (bad && card_id && card_id != bad) {
+        meta_erase(m, "sd_bad");
+        bad = 0;
+    }
+    if (bad && card_id && card_id == bad && m->medium_count >= 2u && m->media[1].mounted) {
+        m->primary_through = m->high;
+        m->primary_held_off = true;
+        return MM_MOUNT_HOLD_OFF;
+    }
+    if (m->active != 0u) {
+        close_open_segment(m);
+        m->active = 0u;
+        m->primary_through = UINT64_MAX;
+        m->primary_failures = 0;
+    }
+    m->primary_held_off = false;
+    return MM_MOUNT_JOURNAL;
+}
+
+bool mm_multi_trust_primary(mm_multi *m)
+{
+    if (!m) return false;
+    bool had = meta_erase(m, "sd_bad");
+    m->primary_held_off = false;
+    return had;
+}
+
+void mm_multi_stats_get(const mm_multi *m, mm_multi_stats *out)
+{
+    *out = (mm_multi_stats){
+        .active_medium = m->active,
+        .primary_mounted = m->medium_count > 0u && m->media[0].mounted,
+        .fallback_mounted = m->medium_count > 1u && m->media[1].mounted,
+        .primary_held_off = m->primary_held_off,
+        .primary_ejected = m->primary_ejected,
+        .boot = m->boot,
+        .next_seq = m->next_seq,
+        .confirmed = m->confirmed,
+        .primary_through = m->primary_through,
+        .retired_segments = m->retired_segments,
+        .write_errors = m->write_errors,
+        .skipped_seqs = m->skipped_seqs,
+        .recovered_tail = m->recovered_tail,
+    };
+    const medium_state *med = &m->media[m->active];
+    if (!med->mounted || !med->dir) return;
+    DIR *d = opendir(med->dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        uint64_t first = 0;
+        if (!parse_seg_name(e->d_name, &first)) continue;
+        out->segment_count++;
+        if (out->oldest_seq == 0u || first < out->oldest_seq) out->oldest_seq = first;
+        char path[MULTI_PATH_MAX];
+        struct stat st;
+        if (format_seg_path(path, med->dir, first) && stat(path, &st) == 0 && st.st_size > 0)
+            out->segment_bytes += (uint64_t)st.st_size;
+    }
+    closedir(d);
+}
+
+void mm_multi_set_barrier(mm_multi *m, mm_journal_barrier barrier, void *context)
+{
+    m->barrier = barrier;
+    m->barrier_ctx = context;
+}
+
+uint64_t mm_multi_prefix(const mm_multi *m) { return m->high; }
+uint64_t mm_multi_high(const mm_multi *m) { return m->high; }
+uint64_t mm_multi_confirmed(const mm_multi *m) { return m->confirmed; }
+uint64_t mm_multi_missed(const mm_multi *m) { (void)m; return 0u; }
+uint64_t mm_multi_next_seq(const mm_multi *m) { return m->next_seq; }
+uint32_t mm_multi_boot(const mm_multi *m) { return m->boot; }
+
+mm_journal_status mm_multi_open(mm_multi **out, const mm_journal_config *config,
+                                const mm_multi_options *options)
+{
+    if (!out || !config || !options || options->medium_count == 0u ||
+        options->medium_count > MM_MULTI_MAX_MEDIA || config->mode != MM_JOURNAL_ORIGIN)
+        return MM_JOURNAL_INVALID;
+    *out = NULL;
+    const mm_allocator *alloc = options->allocator;
+    mm_multi *m = mm_calloc(alloc, 1u, sizeof *m);
+    if (!m) return MM_JOURNAL_NOMEM;
+    m->alloc = alloc;
+    m->config = *config;
+    memcpy(m->key, config->stream.key, config->stream.key_len);
+    m->config.stream.key = m->key;
+    m->medium_count = options->medium_count;
+    m->meta = options->meta;
+    m->failover_threshold = options->failover_threshold ? options->failover_threshold : 3u;
+    m->skip_waits = options->skip_waits ? options->skip_waits : 3u;
+    m->emit_gap_loss = options->emit_gap_loss;
+    m->primary_through = UINT64_MAX;
+
+    for (size_t i = 0; i < options->medium_count; i++) {
+        const mm_medium_config *mc = &options->media[i];
+        size_t lim = mc->segment_bytes ? mc->segment_bytes : (256u * 1024u);
+        if (lim < 512u || lim > MM_JOURNAL_SEGMENT_MAX) {
+            mm_multi_close(m);
+            return MM_JOURNAL_INVALID;
+        }
+        m->media[i].segment_bytes = lim;
+        m->media[i].min_free_percent = mc->min_free_percent;
+        m->media[i].reclaim_confirmed = mc->reclaim_confirmed;
+        m->media[i].expected = mc->expected;
+        m->media[i].card_id = mc->card_id;
+        m->media[i].free_space = mc->free_space;
+        m->media[i].ctx = mc->ctx;
+        if (mc->dir) {
+            m->media[i].dir = mm_strdup(alloc, mc->dir);
+            if (!m->media[i].dir) { mm_multi_close(m); return MM_JOURNAL_NOMEM; }
+            m->media[i].mounted = true;
+        }
+    }
+
+    /* Choose default local metadata directory (prefer fallback/flash if mounted). */
+    const char *mdir = NULL;
+    if (m->medium_count > 1u && m->media[1].mounted) mdir = m->media[1].dir;
+    else if (m->media[0].mounted) mdir = m->media[0].dir;
+    if (!mdir) { mm_multi_close(m); return MM_JOURNAL_IO; }
+    if (!m->meta) {
+        m->meta_dir = mm_strdup(alloc, mdir);
+        if (!m->meta_dir) { mm_multi_close(m); return MM_JOURNAL_NOMEM; }
+        load_local_meta(m);
+    }
+
+    /* Apply CID bad-card hold-off policy. */
+    uint64_t bad = meta_get(m, "sd_bad", 0u);
+    if (m->media[0].mounted && m->media[0].card_id && bad && m->media[0].card_id != bad) {
+        meta_erase(m, "sd_bad");
+        bad = 0;
+    }
+    bool fallback_ok = m->medium_count > 1u && m->media[1].mounted;
+    bool hold_off = m->media[0].mounted && m->media[0].card_id && bad &&
+                    m->media[0].card_id == bad && fallback_ok;
+    if (hold_off) {
+        m->primary_held_off = true;
+        m->active = 1u;
+    } else if (m->media[0].mounted) {
+        m->active = 0u;
+    } else if (fallback_ok) {
+        m->active = 1u;
+    } else {
+        mm_multi_close(m);
+        return MM_JOURNAL_IO;
+    }
+
+    uint64_t floor = meta_get(m, "floor", 1u);
+    if (options->initial_floor > floor) floor = options->initial_floor;
+    if (floor < 1u) floor = 1u;
+    m->next_seq = floor;
+    m->floor_wanted = floor;
+    m->confirmed = meta_get(m, "acked", 0u);
+
+    /* Recover newest segment across all mounted media, truncating torn tail on active. */
+    uint32_t max_boot = (uint32_t)meta_get(m, "boot", 0u);
+    for (size_t i = 0; i < m->medium_count; i++) {
+        if (!m->media[i].mounted) continue;
+        uint64_t newest = 0;
+        if (!find_extreme_segment(m->media[i].dir, true, &newest)) continue;
+        char path[MULTI_PATH_MAX];
+        if (!format_seg_path(path, m->media[i].dir, newest)) continue;
+        stream_scan sc;
+        if (!scan_segment_file(path, m->key, m->config.stream.key_len, &sc)) continue;
+        uint64_t cand_next = sc.records > 0 ? sc.last_seq + 1u : sc.first_seq;
+        if (cand_next > m->next_seq) m->next_seq = cand_next;
+        if (sc.records > 0 && sc.last_seq > m->high) m->high = sc.last_seq;
+        if (sc.max_boot > max_boot) max_boot = sc.max_boot;
+        if (sc.evict_seq > m->last_evict_seq) {
+            m->last_evict_seq = sc.evict_seq;
+            m->last_evict_first = sc.evict_first;
+            m->last_evict_last = sc.evict_last;
+        }
+        if (i == m->active) {
+            if (sc.frontier < sc.file_size) {
+                if (truncate(path, (off_t)sc.frontier) == 0)
+                    m->recovered_tail = (uint32_t)(sc.file_size - sc.frontier);
+            }
+            if (sc.frontier < m->media[i].segment_bytes) {
+                m->seg_file = fopen(path, "ab");
+                if (m->seg_file) {
+                    m->seg_first = sc.first_seq;
+                    m->seg_size = sc.frontier;
+                    m->seg_next = cand_next;
+                }
+            }
+        }
+    }
+
+    if (m->confirmed > m->high) m->high = m->confirmed;
+    if (m->next_seq > 1u && m->next_seq - 1u > m->high && m->confirmed >= m->next_seq - 1u)
+        m->high = m->next_seq - 1u;
+    if (hold_off) m->primary_through = m->next_seq > 1u ? m->next_seq - 1u : 0u;
+    m->boot = max_boot + 1u;
+    meta_set(m, "boot", m->boot);
+    meta_set(m, "floor", m->next_seq);
+
+    *out = m;
+    return MM_JOURNAL_OK;
+}
+
+void mm_multi_close(mm_multi *m)
+{
+    if (!m) return;
+    close_open_segment(m);
+    for (size_t i = 0; i < m->medium_count; i++) mm_free(m->alloc, m->media[i].dir);
+    mm_free(m->alloc, m->meta_dir);
+    mm_free(m->alloc, m);
+}

@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "micromeerschaum/journal.h"
 #include "../src/le.h"
+#include "multi.h"
 #include "volume.h"
 
 #include <dirent.h>
@@ -27,7 +28,9 @@
 struct mm_journal {
     int dir;
     mm_volume *volume;
+    mm_multi *multi;
     mm_journal_config config;
+    const mm_allocator *alloc;
     char key[MM_KEY_MAX];
     bool uncertain;
     uint64_t confirmed, high, bytes;
@@ -43,6 +46,8 @@ struct mm_journal {
     uint64_t at_seq;
     mm_journal_barrier barrier;
     void *context;
+    mm_journal_clock clock_fn;
+    void *clock_ctx;
 };
 
 #ifndef ESP_PLATFORM
@@ -125,7 +130,7 @@ static mm_journal_status load_file(mm_journal *j, const char *name, size_t limit
         st = MM_JOURNAL_CORRUPT;
     if (st == MM_JOURNAL_OK) {
         *size = (size_t)info.st_size;
-        buf = malloc(*size);
+        buf = mm_alloc(j->alloc, *size);
         if (!buf) st = MM_JOURNAL_NOMEM;
     }
     size_t offset = 0;
@@ -138,7 +143,7 @@ static mm_journal_status load_file(mm_journal *j, const char *name, size_t limit
     }
     if (close(fd) < 0 && st == MM_JOURNAL_OK) st = MM_JOURNAL_IO;
     if (st == MM_JOURNAL_OK) *out = buf;
-    else free(buf);
+    else mm_free(j->alloc, buf);
     return st;
 }
 
@@ -193,15 +198,15 @@ static mm_journal_status load_state(mm_journal *j)
         if (c->mode == MM_JOURNAL_RECEIVER && c->role != MM_CUSTODY && j->confirmed) st = MM_JOURNAL_CORRUPT;
         j->high = j->confirmed;
     }
-    free(buf);
+    mm_free(j->alloc, buf);
     return st;
 }
 
-static void *grow(void *ptr, size_t *capacity, size_t elem)
+static void *grow(const mm_allocator *alloc, void *ptr, size_t *capacity, size_t elem)
 {
     size_t n = *capacity ? *capacity * 2 : 8;
     if (n <= *capacity || n > SIZE_MAX / elem) return NULL;
-    void *larger = realloc(ptr, n * elem);
+    void *larger = mm_realloc(alloc, ptr, n * elem);
     if (larger) *capacity = n;
     return larger;
 }
@@ -239,7 +244,7 @@ static mm_journal_status restore_routes(mm_journal *j)
     if (j->volume) {
         const uint8_t *p = mm_volume_routes(j->volume, &j->routes_len);
         if (!j->routes_len) return MM_JOURNAL_OK;
-        j->routes = malloc(j->routes_len);
+        j->routes = mm_alloc(j->alloc, j->routes_len);
         if (!j->routes) return MM_JOURNAL_NOMEM;
         memcpy(j->routes, p, j->routes_len);
     }
@@ -268,7 +273,7 @@ static mm_journal_status account(mm_journal *j, seq_range r)
         ++right;
     }
     if (left == right && j->ranges == j->range_capacity) {
-        void *p = grow(j->coverage, &j->range_capacity, sizeof(*j->coverage));
+        void *p = grow(j->alloc, j->coverage, &j->range_capacity, sizeof(*j->coverage));
         if (!p) return MM_JOURNAL_NOMEM;
         j->coverage = p;
     }
@@ -330,13 +335,13 @@ static mm_journal_status lookup(mm_journal *j, uint64_t seq, const uint8_t **out
         const segment *found = containing(j, seq);
         if (!found) return MM_JOURNAL_NOT_FOUND;
         segment s = *found;
-        free(j->cache);
+        mm_free(j->alloc, j->cache);
         j->cache = NULL;
         size_t size = 0;
         mm_journal_status st = load_segment(j, s.range, &j->cache, &size);
         if (st != MM_JOURNAL_OK) return st == MM_JOURNAL_NOT_FOUND ? MM_JOURNAL_CORRUPT : st;
         if (size != s.size || scan_segment(j, s.range, j->cache, size, &j->offset) != MM_JOURNAL_OK) {
-            free(j->cache);
+            mm_free(j->alloc, j->cache);
             j->cache = NULL;
             return MM_JOURNAL_CORRUPT;
         }
@@ -360,6 +365,7 @@ mm_journal_status mm_journal_read(mm_journal *j, uint64_t seq, uint8_t *out, siz
 {
     if (!j || !seq || !used || (!out && cap)) return MM_JOURNAL_INVALID;
     if (j->uncertain) return MM_JOURNAL_UNCERTAIN;
+    if (j->multi) return mm_multi_read(j->multi, seq, out, cap, used);
     const uint8_t *frame;
     mm_journal_status st = lookup(j, seq, &frame, used);
     if (st != MM_JOURNAL_OK) return st;
@@ -372,6 +378,7 @@ mm_journal_status mm_journal_next(mm_journal *j, uint64_t from, uint64_t *seq)
 {
     if (!j || !from || !seq) return MM_JOURNAL_INVALID;
     if (j->uncertain) return MM_JOURNAL_UNCERTAIN;
+    if (j->multi) return mm_multi_next(j->multi, from, seq);
     if (containing(j, from)) { *seq = from; return MM_JOURNAL_OK; }
     size_t i = upper_bound(j, from);
     if (i == j->count) return MM_JOURNAL_NOT_FOUND;
@@ -383,6 +390,7 @@ mm_journal_status mm_journal_delivery_start(mm_journal *j, uint64_t from, uint64
 {
     if (!j || !seq || !from) return MM_JOURNAL_INVALID;
     if (j->uncertain) return MM_JOURNAL_UNCERTAIN;
+    if (j->multi) return mm_multi_delivery_start(j->multi, from, seq);
     if (containing(j, from)) { *seq = from; return MM_JOURNAL_OK; }
     /* A tiny batch may carry only one record. Deliver evidence first so the
      * receipt can advance across the hole before sending its successors. */
@@ -455,7 +463,7 @@ static mm_journal_status inspect(mm_journal *j, const uint8_t *p, size_t n, seq_
 static mm_journal_status remember(mm_journal *j, segment s, const uint8_t *records, size_t len)
 {
     if (j->count == j->capacity) {
-        void *p = grow(j->segments, &j->capacity, sizeof(*j->segments));
+        void *p = grow(j->alloc, j->segments, &j->capacity, sizeof(*j->segments));
         if (!p) return MM_JOURNAL_NOMEM;
         j->segments = p;
     }
@@ -500,7 +508,7 @@ static mm_journal_status restore_segment(mm_journal *j, seq_range range)
             (st == MM_JOURNAL_OK && added != size)) st = MM_JOURNAL_CORRUPT;
     }
     if (st == MM_JOURNAL_OK) st = remember(j, (segment){range, size}, buf + header, size - header);
-    free(buf);
+    mm_free(j->alloc, buf);
     return st;
 }
 
@@ -564,7 +572,8 @@ static mm_journal_status recover(mm_journal *j, bool provision)
 }
 
 static mm_journal_status open_store(mm_journal **out, const char *directory,
-                                    const mm_journal_config *config, bool create,
+                                    const mm_journal_config *config,
+                                    const mm_allocator *allocator, bool create,
                                     const mm_volume_options *options)
 {
     if (!out) return MM_JOURNAL_INVALID;
@@ -576,14 +585,15 @@ static mm_journal_status open_store(mm_journal **out, const char *directory,
     uint8_t check[MM_RECEIPT_MAX];
     if (!mm_receipt_encode(check, sizeof(check), &scope)) return MM_JOURNAL_INVALID;
 
-    mm_journal *j = calloc(1, sizeof(*j));
+    mm_journal *j = mm_calloc(allocator, 1, sizeof(*j));
     if (!j) return MM_JOURNAL_NOMEM;
     j->config = *config;
+    j->alloc = allocator;
     memcpy(j->key, config->stream.key, config->stream.key_len);
     j->config.stream.key = j->key;
     j->dir = -1;
     mm_journal_status st;
-    if (options) st = mm_volume_open(&j->volume, directory, options, create);
+    if (options) st = mm_volume_open(&j->volume, directory, options, j->alloc, create);
 #ifndef ESP_PLATFORM
     else {
         j->dir = open(directory, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
@@ -601,50 +611,142 @@ static mm_journal_status open_store(mm_journal **out, const char *directory,
     return MM_JOURNAL_OK;
 }
 
+mm_journal_status mm_journal_open_volume_alloc(mm_journal **out, const char *path,
+                                               const mm_journal_config *config,
+                                               const mm_volume_options *options,
+                                               const mm_allocator *allocator, bool create)
+{
+    if (!options) return MM_JOURNAL_INVALID;
+    return open_store(out, path, config, allocator, create, options);
+}
+
 mm_journal_status mm_journal_open_volume(mm_journal **out, const char *path,
                                          const mm_journal_config *config,
                                          const mm_volume_options *options, bool create)
 {
-    if (!options) return MM_JOURNAL_INVALID;
-    return open_store(out, path, config, create, options);
+    return mm_journal_open_volume_alloc(out, path, config, options, NULL, create);
 }
 
-mm_journal_status mm_journal_open(mm_journal **out, const char *directory,
-                                  const mm_journal_config *config, bool create)
+mm_journal_status mm_journal_open_alloc(mm_journal **out, const char *directory,
+                                        const mm_journal_config *config,
+                                        const mm_allocator *allocator, bool create)
 {
 #ifndef ESP_PLATFORM
-    return open_store(out, directory, config, create, NULL);
+    return open_store(out, directory, config, allocator, create, NULL);
 #else
     if (!directory) return MM_JOURNAL_INVALID;
     char path[256];
     int n = snprintf(path, sizeof(path), "%s/PIPE.MM", directory);
     if (n < 0 || (size_t)n >= sizeof(path)) return MM_JOURNAL_INVALID;
     const mm_volume_options options = {16, 4096, MM_KEEP_OLD};
-    return open_store(out, path, config, create, &options);
+    return open_store(out, path, config, allocator, create, &options);
 #endif
 }
+
+mm_journal_status mm_journal_open(mm_journal **out, const char *directory,
+                                  const mm_journal_config *config, bool create)
+{
+    return mm_journal_open_alloc(out, directory, config, NULL, create);
+}
+
+mm_journal_status mm_journal_open_multi(mm_journal **out,
+                                        const mm_journal_config *config,
+                                        const mm_multi_options *options)
+{
+    if (!out) return MM_JOURNAL_INVALID;
+    *out = NULL;
+    if (!config || !options || mm_stream_check(&config->stream) != MM_OK ||
+        config->mode != MM_JOURNAL_ORIGIN)
+        return MM_JOURNAL_INVALID;
+    const mm_receipt scope = {config->stream, config->role, config->issuer, config->destination, 0};
+    uint8_t check[MM_RECEIPT_MAX];
+    if (!mm_receipt_encode(check, sizeof(check), &scope)) return MM_JOURNAL_INVALID;
+
+    mm_journal *j = mm_calloc(options->allocator, 1, sizeof(*j));
+    if (!j) return MM_JOURNAL_NOMEM;
+    j->config = *config;
+    j->alloc = options->allocator;
+    memcpy(j->key, config->stream.key, config->stream.key_len);
+    j->config.stream.key = j->key;
+    j->dir = -1;
+    mm_journal_status st = mm_multi_open(&j->multi, &j->config, options);
+    if (st != MM_JOURNAL_OK) { mm_journal_close(j); return st; }
+    *out = j;
+    return MM_JOURNAL_OK;
+}
+
+mm_journal_status mm_journal_raise_floor(mm_journal *j, uint64_t floor)
+{
+    if (!j || !j->multi) return MM_JOURNAL_INVALID;
+    return mm_multi_raise_floor(j->multi, floor);
+}
+
+mm_eject_result mm_journal_eject_primary(mm_journal *j, bool force, uint64_t *unacked_out)
+{
+    if (!j || !j->multi) {
+        if (unacked_out) *unacked_out = 0;
+        return MM_EJECT_NO_CARD;
+    }
+    return mm_multi_eject_primary(j->multi, force, unacked_out);
+}
+
+mm_mount_result mm_journal_mount_primary(mm_journal *j, const char *dir, uint64_t card_id,
+                                         mm_free_space_fn free_space, void *free_ctx)
+{
+    if (!j || !j->multi) return MM_MOUNT_NO_SLOT;
+    return mm_multi_mount_primary(j->multi, dir, card_id, free_space, free_ctx);
+}
+
+bool mm_journal_trust_primary(mm_journal *j)
+{
+    return j && j->multi && mm_multi_trust_primary(j->multi);
+}
+
+bool mm_journal_multi_stats(const mm_journal *j, mm_multi_stats *out)
+{
+    if (!j || !j->multi || !out) return false;
+    mm_multi_stats_get(j->multi, out);
+    return true;
+}
+
+/* Internal hook for core/storage/buffered.c to flush pre-encoded runs directly. */
+mm_multi *mm_journal_multi_handle(mm_journal *j) { return j ? j->multi : NULL; }
 
 void mm_journal_close(mm_journal *j)
 {
     if (!j) return;
+    const mm_allocator *alloc = j->alloc;
     if (j->dir >= 0) close(j->dir);
     mm_volume_close(j->volume);
-    free(j->routes);
-    free(j->segments);
-    free(j->coverage);
-    free(j->cache);
-    free(j);
+    mm_multi_close(j->multi);
+    mm_free(alloc, j->routes);
+    mm_free(alloc, j->segments);
+    mm_free(alloc, j->coverage);
+    mm_free(alloc, j->cache);
+    mm_free(alloc, j);
 }
 
 const mm_journal_config *mm_journal_config_get(const mm_journal *j) { return &j->config; }
+const mm_allocator *mm_journal_allocator_get(const mm_journal *j) { return j ? j->alloc : NULL; }
 bool mm_journal_needs_reopen(const mm_journal *j) { return j->uncertain; }
 uint64_t mm_journal_prefix(const mm_journal *j)
 {
+    if (j->multi) return mm_multi_prefix(j->multi);
     return j->ranges && j->coverage[0].first == 1 ? j->coverage[0].last : 0;
 }
-uint64_t mm_journal_missed(const mm_journal *j) { return j->volume ? mm_volume_missed(j->volume) : 0; }
-uint64_t mm_journal_high(const mm_journal *j) { return j->high; }
-uint64_t mm_journal_confirmed(const mm_journal *j) { return j->confirmed; }
+uint64_t mm_journal_missed(const mm_journal *j)
+{
+    if (j->multi) return mm_multi_missed(j->multi);
+    return j->volume ? mm_volume_missed(j->volume) : 0;
+}
+uint64_t mm_journal_high(const mm_journal *j)
+{
+    return j->multi ? mm_multi_high(j->multi) : j->high;
+}
+uint64_t mm_journal_confirmed(const mm_journal *j)
+{
+    return j->multi ? mm_multi_confirmed(j->multi) : j->confirmed;
+}
 
 static size_t segment_limit(mm_journal *j)
 {
@@ -659,7 +761,7 @@ static void forget_through(mm_journal *j, uint64_t through)
     if (!removed) return;
     j->count -= removed;
     memmove(j->segments, j->segments + removed, j->count * sizeof(*j->segments));
-    free(j->cache);
+    mm_free(j->alloc, j->cache);
     j->cache = NULL;
 }
 
@@ -710,7 +812,7 @@ static mm_journal_status commit(mm_journal *j, const uint8_t *records, size_t le
         return MM_JOURNAL_FULL;
 
     if (route) {
-        uint8_t *next = malloc(MM_ROUTE_BYTES + 4);
+        uint8_t *next = mm_alloc(j->alloc, MM_ROUTE_BYTES + 4);
         if (!next) return MM_JOURNAL_NOMEM;
         size_t size = 0;
         st = merge_route(j->routes, j->routes_len, route, next, &size);
@@ -726,13 +828,13 @@ static mm_journal_status commit(mm_journal *j, const uint8_t *records, size_t le
             }
 #endif
             if (st == MM_JOURNAL_OK) {
-                free(j->routes);
+                mm_free(j->alloc, j->routes);
                 j->routes = next;
                 j->routes_len = size;
                 next = NULL;
             }
         }
-        free(next);
+        mm_free(j->alloc, next);
         if (st != MM_JOURNAL_OK) return st;
     }
 
@@ -791,6 +893,7 @@ mm_journal_status mm_journal_flush_loss(mm_journal *j)
 {
     if (!j || j->config.mode != MM_JOURNAL_ORIGIN) return MM_JOURNAL_INVALID;
     if (j->uncertain) return MM_JOURNAL_UNCERTAIN;
+    if (j->multi) return MM_JOURNAL_OK;
     uint64_t missed = mm_journal_missed(j);
     if (!missed) return MM_JOURNAL_OK;
     if (j->high == UINT64_MAX) return MM_JOURNAL_FULL;
@@ -855,6 +958,7 @@ mm_journal_status mm_journal_append_group(mm_journal *j, const mm_sample *rows, 
     *first_seq = 0;
     if (!j || j->config.mode != MM_JOURNAL_ORIGIN || (!rows && count)) return MM_JOURNAL_INVALID;
     if (j->uncertain) return MM_JOURNAL_UNCERTAIN;
+    if (j->multi) return mm_multi_append_group(j->multi, rows, count, first_seq);
     if (!count) return MM_JOURNAL_OK;
     if (count > UINT64_MAX - j->high) return MM_JOURNAL_FULL;
     size_t len = 0;
@@ -868,7 +972,7 @@ mm_journal_status mm_journal_append_group(mm_journal *j, const mm_sample *rows, 
         if (n > cap - len) return MM_JOURNAL_TOO_SMALL;
         len += n;
     }
-    uint8_t *buf = malloc(len + (keep_new ? LOSS_FRAME : 0));
+    uint8_t *buf = mm_alloc(j->alloc, len + (keep_new ? LOSS_FRAME : 0));
     if (!buf) return MM_JOURNAL_NOMEM;
     mm_journal_status st = MM_JOURNAL_OK;
     size_t off = 0;
@@ -898,7 +1002,7 @@ mm_journal_status mm_journal_append_group(mm_journal *j, const mm_sample *rows, 
             else if (st == MM_JOURNAL_UNCERTAIN) uncertain(j);
         }
     }
-    free(buf);
+    mm_free(j->alloc, buf);
     return st;
 }
 
@@ -913,6 +1017,7 @@ mm_journal_status mm_journal_confirm(mm_journal *j, const mm_receipt *receipt)
 {
     if (!j || !receipt || (j->config.mode == MM_JOURNAL_RECEIVER && j->config.role != MM_CUSTODY)) return MM_JOURNAL_INVALID;
     if (j->uncertain) return MM_JOURNAL_UNCERTAIN;
+    if (j->multi) return mm_multi_confirm(j->multi, receipt);
     const mm_journal_config *c = &j->config;
     bool relay = c->mode == MM_JOURNAL_RECEIVER;
     if (receipt->role != (relay ? MM_DESTINATION : c->role) ||
@@ -929,10 +1034,31 @@ mm_journal_status mm_journal_confirm(mm_journal *j, const mm_receipt *receipt)
     return st;
 }
 
+mm_journal_status mm_journal_confirm_custody(mm_journal *j, uint64_t authenticated_custodian,
+                                             const mm_receipt *receipt)
+{
+    if (!j || !receipt || !authenticated_custodian || j->config.mode != MM_JOURNAL_ORIGIN)
+        return MM_JOURNAL_INVALID;
+    if (j->uncertain) return MM_JOURNAL_UNCERTAIN;
+    if (j->multi) return mm_multi_confirm_custody(j->multi, authenticated_custodian, receipt);
+    const mm_journal_config *c = &j->config;
+    if (receipt->role != MM_CUSTODY || receipt->issuer != authenticated_custodian ||
+        receipt->destination != c->destination || !mm_stream_equal(&receipt->stream, &c->stream))
+        return MM_JOURNAL_CONFLICT;
+    uint64_t through = receipt->through;
+    if (through > j->high) return MM_JOURNAL_INVALID;
+    if (through <= j->confirmed) return MM_JOURNAL_OK;
+    mm_journal_status st = store_state(j, through);
+    if (st == MM_JOURNAL_UNCERTAIN) return uncertain(j);
+    if (st == MM_JOURNAL_OK) j->confirmed = through;
+    return st;
+}
+
 mm_journal_status mm_journal_reclaim(mm_journal *j)
 {
     if (!j || (j->config.mode == MM_JOURNAL_RECEIVER && j->config.role != MM_CUSTODY)) return MM_JOURNAL_INVALID;
     if (j->uncertain) return MM_JOURNAL_UNCERTAIN;
+    if (j->multi) return mm_multi_reclaim(j->multi);
     if (j->volume) {
         mm_journal_status st = mm_volume_trim(j->volume, j->confirmed);
         if (st != MM_JOURNAL_OK) return st == MM_JOURNAL_UNCERTAIN ? uncertain(j) : st;
@@ -959,7 +1085,7 @@ mm_journal_status mm_journal_reclaim(mm_journal *j)
         return st == MM_JOURNAL_FULL ? MM_JOURNAL_OK : st;
     }
     j->count = kept;
-    free(j->cache);
+    mm_free(j->alloc, j->cache);
     j->cache = NULL;
 #ifndef ESP_PLATFORM
     if (!j->volume && sync_fd(j, j->dir) < 0) return uncertain(j);
@@ -972,8 +1098,21 @@ mm_journal_status mm_journal_reclaim(mm_journal *j)
 void mm_journal_set_barrier(mm_journal *j, mm_journal_barrier barrier, void *context)
 {
     if (j->volume) mm_volume_set_barrier(j->volume, barrier, context);
+    if (j->multi) mm_multi_set_barrier(j->multi, barrier, context);
     j->barrier = barrier;
     j->context = context;
+}
+
+void mm_journal_set_clock(mm_journal *j, mm_journal_clock clock, void *context)
+{
+    if (!j) return;
+    j->clock_fn = clock;
+    j->clock_ctx = context;
+}
+
+int64_t mm_journal_now_us(const mm_journal *j)
+{
+    return (j && j->clock_fn) ? j->clock_fn(j->clock_ctx) : 0;
 }
 
 const char *mm_journal_status_name(mm_journal_status st)

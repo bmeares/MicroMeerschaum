@@ -31,6 +31,7 @@ _Static_assert(ENTRY_START + (MM_VOLUME_MAX_SLOTS + 1u) * ENTRY_SIZE <= CHECKSUM
 struct mm_volume {
     int fd;
     mm_volume_options opt;
+    const mm_allocator *alloc;
     unsigned page;
     bool repair, routes_dirty;
     uint8_t manifest[PAGE_SIZE];
@@ -148,7 +149,7 @@ static bool valid_page(const uint8_t *p)
 }
 static mm_journal_status restore(mm_volume *v)
 {
-    uint8_t *second = malloc(PAGE_SIZE);
+    uint8_t *second = mm_alloc(v->alloc, PAGE_SIZE);
     if (!second) return MM_JOURNAL_NOMEM;
     mm_journal_status st = transfer(v, 0, v->manifest, NULL, PAGE_SIZE);
     if (st == MM_JOURNAL_OK) st = transfer(v, PAGE_STRIDE, second, NULL, PAGE_SIZE);
@@ -163,7 +164,7 @@ static mm_journal_status restore(mm_volume *v)
             v->page = 1;
         }
     }
-    free(second);
+    mm_free(v->alloc, second);
     if (st != MM_JOURNAL_OK) return st;
     if (mm_get32(v->manifest + 16) != v->opt.segments ||
         mm_get32(v->manifest + 20) != v->opt.segment_bytes ||
@@ -201,15 +202,15 @@ static mm_journal_status initialize(mm_volume *v)
 #ifndef ESP_PLATFORM
 /* POSIX file fsync covers data and inode metadata. Its directory barrier
  * separately establishes the name of the image across initial provisioning. */
-static mm_journal_status sync_parent(const char *path)
+static mm_journal_status sync_parent(const mm_allocator *alloc, const char *path)
 {
-    char *directory = strdup(path);
+    char *directory = mm_strdup(alloc, path);
     if (!directory) return MM_JOURNAL_NOMEM;
     char *slash = strrchr(directory, '/');
     if (slash == directory) directory[1] = 0;
     else if (slash) *slash = 0;
     int fd = open(slash ? directory : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    free(directory);
+    mm_free(alloc, directory);
     if (fd < 0) return MM_JOURNAL_IO;
     int rc;
     do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
@@ -219,20 +220,21 @@ static mm_journal_status sync_parent(const char *path)
 #endif
 
 mm_journal_status mm_volume_open(mm_volume **out, const char *path, const mm_volume_options *opt,
-                                 bool create)
+                                 const mm_allocator *allocator, bool create)
 {
     if (!out || !path || !opt || opt->segments < 2 || opt->segments > MM_VOLUME_MAX_SLOTS ||
         opt->segment_bytes < 512 || opt->segment_bytes > MM_JOURNAL_SEGMENT_MAX ||
         (opt->retention != MM_KEEP_OLD && opt->retention != MM_KEEP_NEW)) return MM_JOURNAL_INVALID;
     *out = NULL;
-    mm_volume *v = calloc(1, sizeof(*v));
+    mm_volume *v = mm_calloc(allocator, 1, sizeof(*v));
     if (!v) return MM_JOURNAL_NOMEM;
     v->opt = *opt;
+    v->alloc = allocator;
     v->fd = -1;
 #ifdef ESP_PLATFORM
-    v->path = strdup(path);
-    if (!v->path) { free(v); return MM_JOURNAL_NOMEM; }
-    if (!claim(v)) { free(v->path); free(v); return MM_JOURNAL_BUSY; }
+    v->path = mm_strdup(allocator, path);
+    if (!v->path) { mm_free(allocator, v); return MM_JOURNAL_NOMEM; }
+    if (!claim(v)) { mm_free(allocator, v->path); mm_free(allocator, v); return MM_JOURNAL_BUSY; }
 #endif
     bool fresh = false;
     if (create) {
@@ -258,7 +260,7 @@ mm_journal_status mm_volume_open(mm_volume **out, const char *path, const mm_vol
         }
     }
 #ifndef ESP_PLATFORM
-    if (st == MM_JOURNAL_OK) st = sync_parent(path);
+    if (st == MM_JOURNAL_OK) st = sync_parent(allocator, path);
 #endif
     if (st != MM_JOURNAL_OK) { mm_volume_close(v); return st; }
     *out = v;
@@ -268,6 +270,7 @@ mm_journal_status mm_volume_open(mm_volume **out, const char *path, const mm_vol
 void mm_volume_close(mm_volume *v)
 {
     if (!v) return;
+    const mm_allocator *alloc = v->alloc;
     if (v->fd >= 0) close(v->fd);
 #ifdef ESP_PLATFORM
     pthread_mutex_lock(&registry_lock);
@@ -275,9 +278,9 @@ void mm_volume_close(mm_volume *v)
     while (*it != v) it = &(*it)->next;
     *it = v->next;
     pthread_mutex_unlock(&registry_lock);
-    free(v->path);
+    mm_free(alloc, v->path);
 #endif
-    free(v);
+    mm_free(alloc, v);
 }
 void mm_volume_set_barrier(mm_volume *v, mm_journal_barrier fn, void *context)
 {
@@ -325,7 +328,7 @@ mm_journal_status mm_volume_state(mm_volume *v, uint8_t **out, size_t *size)
 {
     *size = mm_get32(v->manifest + 28);
     if (!*size) return MM_JOURNAL_NOT_FOUND;
-    *out = malloc(*size);
+    *out = mm_alloc(v->alloc, *size);
     if (!*out) return MM_JOURNAL_NOMEM;
     memcpy(*out, v->manifest + STATE_START, *size);
     return MM_JOURNAL_OK;
@@ -342,10 +345,10 @@ mm_journal_status mm_volume_read(mm_volume *v, seq_range range, uint8_t **out, s
     for (unsigned i = 0; i <= v->opt.segments; ++i) {
         segment s = descriptor(v, i);
         if (s.range.first != range.first || s.range.last != range.last) continue;
-        uint8_t *buf = malloc(s.size);
+        uint8_t *buf = mm_alloc(v->alloc, s.size);
         if (!buf) return MM_JOURNAL_NOMEM;
         mm_journal_status st = transfer(v, slot_offset(v, i), buf, NULL, s.size);
-        if (st != MM_JOURNAL_OK) { free(buf); return st; }
+        if (st != MM_JOURNAL_OK) { mm_free(v->alloc, buf); return st; }
         *out = buf;
         *size = s.size;
         return MM_JOURNAL_OK;

@@ -173,83 +173,126 @@ static bool fail(mm_action_output *out, const char *s)
     return false;
 }
 
-static bool append(cJSON *array, cJSON *item)
+/* Begin a single-frame reply directly in s->reply using mm_json (zero cJSON
+ * reply-tree heap allocations). Reserves 1 byte for the trailing LF. */
+static bool reply_begin(mm_device_session *s, mm_action_output *frame_out, mm_json *j,
+                        const char *id, bool ok)
 {
-    if (item && cJSON_AddItemToArray(array, item)) return true;
-    cJSON_Delete(item);
+    mm_action_output_init(frame_out, s->reply, sizeof s->reply);
+    if (!mm_action_write(frame_out, MM_SESSION_PREFIX, PREFIX_LEN)) return false;
+    mm_json_init(j, frame_out, MM_SESSION_FRAME_MAX - PREFIX_LEN - 1u);
+    return mm_json_object_begin(j) &&
+           mm_json_key(j, "v") && mm_json_int64(j, 1) &&
+           mm_json_key(j, "id") && mm_json_string(j, id) &&
+           mm_json_key(j, "ok") && mm_json_bool(j, ok) &&
+           mm_json_key(j, ok ? "data" : "error");
+}
+
+static size_t reply_finish(mm_action_output *frame_out, mm_json *j)
+{
+    if (!mm_json_object_end(j) || !mm_json_finish(j)) return 0;
+    if (frame_out->len >= MM_SESSION_FRAME_MAX) return 0;
+    frame_out->data[frame_out->len++] = '\n';
+    frame_out->data[frame_out->len] = '\0';
+    return frame_out->len;
+}
+
+static bool emit_cjson_scalar(mm_json *j, const cJSON *v)
+{
+    if (cJSON_IsNull(v)) return mm_json_null(j);
+    if (cJSON_IsBool(v)) return mm_json_bool(j, cJSON_IsTrue(v));
+    if (cJSON_IsString(v)) return mm_json_string(j, v->valuestring);
+    if (cJSON_IsNumber(v)) {
+        double d = v->valuedouble;
+        if (!isfinite(d)) return false;
+        if (fabs(d) <= 9007199254740991.0 && trunc(d) == d)
+            return mm_json_int64(j, (int64_t)d);
+        return mm_json_double(j, d);
+    }
+    if (cJSON_IsObject(v) && v->child && !v->child->next && !strcmp(v->child->string, "$us"))
+        return mm_json_time_us(j, (int64_t)v->child->valuedouble);
     return false;
 }
 
-/* May be called while building a page to check its actual escaped wire size. */
-static size_t encode(mm_device_session *s, const char *id, bool ok, cJSON *data)
+static bool emit_cjson_rows(mm_json *j, const cJSON *rows)
 {
-    cJSON *root = cJSON_CreateObject();
-    bool built = root && cJSON_AddNumberToObject(root, "v", 1) && cJSON_AddStringToObject(root, "id", id) &&
-                 cJSON_AddBoolToObject(root, "ok", ok) && cJSON_AddItemReferenceToObject(root, ok ? "data" : "error", data);
-    memcpy(s->reply, MM_SESSION_PREFIX, PREFIX_LEN);
-    if (built) built = cJSON_PrintPreallocated(root, s->reply + PREFIX_LEN,
-                                                (int)(sizeof s->reply - PREFIX_LEN), false);
-    cJSON_Delete(root);
-    if (!built) return 0;
-    size_t n = strlen(s->reply);
-    if (n >= MM_SESSION_FRAME_MAX || !mm_utf8_valid((const uint8_t *)s->reply, n)) return 0;
-    s->reply[n++] = '\n';
-    return n;
-}
-
-static cJSON *catalog_item(const mm_device_session_config *c, const mm_session_pipe *p)
-{
-    cJSON *item = cJSON_CreateObject();
-    cJSON *key = item ? cJSON_AddArrayToObject(item, "key") : NULL;
-    cJSON *filters = item ? cJSON_AddArrayToObject(item, "filters") : NULL;
-    if (!key || !filters ||
-        ((p->filters & MM_SESSION_FILTER_BEGIN) && !append(filters, cJSON_CreateString("begin"))) ||
-        ((p->filters & MM_SESSION_FILTER_END) && !append(filters, cJSON_CreateString("end"))) ||
-        ((p->filters & MM_SESSION_FILTER_PARAMS) && !append(filters, cJSON_CreateString("params"))) ||
-        !append(key, cJSON_CreateString(p->connector)) || !append(key, cJSON_CreateString(p->metric)) ||
-        !append(key, p->location ? cJSON_CreateString(p->location) : cJSON_CreateNull()) ||
-        !cJSON_AddNumberToObject(item, "id", p->id) || !cJSON_AddStringToObject(item, "instance", p->instance) ||
-        !cJSON_AddBoolToObject(item, "read", p->read && c->allow_op("read", c->user) && allowed(c, p, MM_SESSION_READ)) ||
-        !cJSON_AddBoolToObject(item, "write", p->write && c->allow_op("write", c->user) && allowed(c, p, MM_SESSION_WRITE))) {
-        cJSON_Delete(item);
-        return NULL;
+    if (!mm_json_array_begin(j)) return false;
+    for (const cJSON *row = rows->child; row; row = row->next) {
+        if (!mm_json_object_begin(j)) return false;
+        for (const cJSON *v = row->child; v; v = v->next) {
+            if (!mm_json_key(j, v->string) || !emit_cjson_scalar(j, v)) return false;
+        }
+        if (!mm_json_object_end(j)) return false;
     }
-    return item;
+    return mm_json_array_end(j);
 }
 
-static bool catalog(mm_device_session *s, const cJSON *request, const char *id, cJSON **data, mm_action_output *out)
+static bool emit_catalog_item(mm_json *j, const mm_device_session_config *c, const mm_session_pipe *p)
+{
+    bool can_read = (p->read_stream || p->read) && c->allow_op("read", c->user) && allowed(c, p, MM_SESSION_READ);
+    bool can_write = p->write && c->allow_op("write", c->user) && allowed(c, p, MM_SESSION_WRITE);
+    if (!mm_json_object_begin(j) ||
+        !mm_json_key(j, "id") || !mm_json_int64(j, p->id) ||
+        !mm_json_key(j, "key") || !mm_json_array_begin(j) ||
+        !mm_json_string(j, p->connector) || !mm_json_string(j, p->metric) ||
+        !(p->location ? mm_json_string(j, p->location) : mm_json_null(j)) ||
+        !mm_json_array_end(j) ||
+        !mm_json_key(j, "instance") || !mm_json_string(j, p->instance) ||
+        !mm_json_key(j, "read") || !mm_json_bool(j, can_read) ||
+        !mm_json_key(j, "write") || !mm_json_bool(j, can_write) ||
+        !mm_json_key(j, "filters") || !mm_json_array_begin(j))
+        return false;
+    if ((p->filters & MM_SESSION_FILTER_BEGIN) && !mm_json_string(j, "begin")) return false;
+    if ((p->filters & MM_SESSION_FILTER_END) && !mm_json_string(j, "end")) return false;
+    if ((p->filters & MM_SESSION_FILTER_PARAMS) && !mm_json_string(j, "params")) return false;
+    return mm_json_array_end(j) && mm_json_object_end(j);
+}
+
+static bool catalog(mm_device_session *s, const cJSON *request, const char *id,
+                    mm_action_output *frame_out, mm_json *j, mm_action_output *err)
 {
     int offset = 0, limit = 16;
     const cJSON *off = MEMBER(request, "offset"), *lim = MEMBER(request, "limit");
     if ((off && !integer(off, INT_MAX, &offset)) || (lim && !integer(lim, 64, &limit)))
-        return fail(out, "Invalid catalog page.");
-    *data = cJSON_CreateObject();
-    cJSON *items = *data ? cJSON_AddArrayToObject(*data, "items") : NULL;
-    cJSON *more = items ? cJSON_AddFalseToObject(*data, "more") : NULL;
-    if (!more) return fail(out, "Out of memory.");
+        return fail(err, "Invalid catalog page.");
+    if (!reply_begin(s, frame_out, j, id, true) ||
+        !mm_json_object_begin(j) || !mm_json_key(j, "items") || !mm_json_array_begin(j))
+        return fail(err, "Reply exceeds budget or unavailable.");
+    /* Reserve exact closing trailer bytes: ],"more":false}} = 16 bytes (15 for true). */
+    const size_t trailer = 16u;
     int count = 0;
+    bool more = false;
     const mm_device_session_config *c = s->config;
     for (size_t i = 0; i < c->pipe_count; i++) {
         const mm_session_pipe *p = &c->pipes[i];
         if (!allowed(c, p, MM_SESSION_DISCOVER)) continue;
         if (offset) { offset--; continue; }
-        if (count == limit) { cJSON_SetBoolValue(more, true); break; }
-        if (!append(items, catalog_item(c, p))) return fail(out, "Out of memory.");
-        if (!encode(s, id, true, *data)) {
-            cJSON_DeleteItemFromArray(items, count);
-            if (!count) return fail(out, "Catalog entry exceeds frame limit.");
-            cJSON_SetBoolValue(more, true);
+        if (count == limit) { more = true; break; }
+        /* Snapshot buffer length and JSON state so an entry that exceeds the
+         * frame budget can be cleanly rolled back to set more=true. */
+        size_t saved_len = frame_out->len;
+        mm_json saved_j = *j;
+        bool ok = emit_catalog_item(j, c, p) && mm_json_remaining(j) >= trailer;
+        if (!ok) {
+            frame_out->len = saved_len;
+            frame_out->data[saved_len] = '\0';
+            frame_out->truncated = false;
+            frame_out->failed = false;
+            *j = saved_j;
+            if (!count) return fail(err, "Catalog entry exceeds frame limit.");
+            more = true;
             break;
         }
         count++;
     }
-    return true;
+    return mm_json_array_end(j) &&
+           mm_json_key(j, "more") && mm_json_bool(j, more) &&
+           mm_json_object_end(j);
 }
 
 typedef struct {
     const mm_actions *registry;
-    cJSON *list;
-    size_t size;
+    mm_json *j;
     bool ok;
 } action_list;
 
@@ -257,8 +300,7 @@ static void list_name(const char *name, void *ctx)
 {
     action_list *l = ctx;
     if (!l->ok) return;
-    l->size += strlen(name) + 3u;
-    l->ok = l->size <= MM_SESSION_FRAME_MAX && append(l->list, cJSON_CreateString(name));
+    l->ok = mm_json_string(l->j, name);
 }
 
 static void list_action(const mm_action *a, void *ctx) { list_name(a->name, ctx); }
@@ -271,36 +313,63 @@ static void list_canonical(const char *name, void *ctx)
     }
 }
 
+/* Stream callback for actions invoked via @micro: writes action text directly
+ * into an open JSON string in s->reply with zero intermediate DOM allocation. */
+static bool stream_action_to_json(const char *bytes, size_t len, void *ctx)
+{
+    mm_json *j = ctx;
+    if (memchr(bytes, 0, len)) return false;
+    return mm_json_raw_string_chunk(j, bytes, len);
+}
+
 static bool named_actions(mm_device_session *s, const char *op, const cJSON *request,
-                          cJSON **data, mm_action_output *out)
+                          const char *id, mm_action_output *frame_out, mm_json *j,
+                          mm_action_output *err)
 {
     const mm_action_view *v = &s->config->view;
     const char *line = cJSON_GetStringValue(MEMBER(request, "line"));
-    if (strcmp(op, "actions") && !line) return fail(out, "Expected an action line.");
+    if (strcmp(op, "actions") && !line) return fail(err, "Expected an action line.");
     if (!strcmp(op, "action")) {
-        bool ok = mm_actions_dispatch(v, line, strlen(line), s->config->mode, &s->work, out);
-        if (!ok) return false;
-        *data = cJSON_CreateString(out->data);
-        return *data != NULL;
+        /* Stream action output straight into s->reply's JSON string; if the
+         * action fails, mm_device_session_line resets s->reply and emits error. */
+        if (!reply_begin(s, frame_out, j, id, true) || !mm_json_raw_string_begin(j))
+            return fail(err, "Reply exceeds budget or unavailable.");
+        mm_action_output action_out;
+        char scratch[128];
+        mm_action_stream_init(&action_out, scratch, sizeof scratch, stream_action_to_json, j);
+        bool ok = mm_actions_dispatch(v, line, strlen(line), s->config->mode, &s->work, &action_out);
+        if (!ok) {
+            /* Action failed: capture any flushed/buffered message into err. */
+            if (action_out.len && !action_out.failed)
+                mm_action_write(err, action_out.data, action_out.len);
+            return false;
+        }
+        if (!mm_action_flush(&action_out) || action_out.truncated || action_out.failed ||
+            !mm_json_raw_string_end(j))
+            return fail(err, "Reply exceeds budget or unavailable.");
+        return true;
     }
-    *data = cJSON_CreateArray();
-    if (!*data) return fail(out, "Out of memory.");
-    action_list l = {v->registry, *data, 0, true};
+    if (!reply_begin(s, frame_out, j, id, true) || !mm_json_array_begin(j))
+        return fail(err, "Reply exceeds budget or unavailable.");
+    action_list l = {v->registry, j, true};
     if (!strcmp(op, "actions")) mm_actions_visit(v, list_action, &l);
     else mm_actions_complete(v, line, strlen(line), list_canonical, &l);
-    return l.ok || fail(out, "Action list exceeds frame limit.");
+    if (!l.ok || !mm_json_array_end(j)) return fail(err, "Action list exceeds frame limit.");
+    return true;
 }
 
-static bool pipe_operation(const mm_device_session_config *c, const cJSON *req, bool write,
-                           cJSON **data, mm_action_output *out)
+static bool pipe_operation(mm_device_session *s, const cJSON *req, bool write,
+                           const char *id, mm_action_output *frame_out, mm_json *j,
+                           mm_action_output *err)
 {
+    const mm_device_session_config *c = s->config;
     const cJSON *key = MEMBER(req, "key");
-    if (!cJSON_IsArray(key) || cJSON_GetArraySize(key) != 3) return fail(out, "Invalid Pipe key.");
+    if (!cJSON_IsArray(key) || cJSON_GetArraySize(key) != 3) return fail(err, "Invalid Pipe key.");
     const char *connector = cJSON_GetStringValue(key->child), *metric = cJSON_GetStringValue(key->child->next);
     const cJSON *loc = key->child->next->next;
     const char *location = cJSON_GetStringValue(loc);
     if (!text_key(connector) || !text_key(metric) || (!cJSON_IsNull(loc) && !text_key(location)))
-        return fail(out, "Invalid Pipe key.");
+        return fail(err, "Invalid Pipe key.");
     const mm_session_pipe *p = NULL;
     for (size_t i = 0; i < c->pipe_count; i++) {
         const mm_session_pipe *candidate = &c->pipes[i];
@@ -311,35 +380,47 @@ static bool pipe_operation(const mm_device_session_config *c, const cJSON *req, 
         }
     }
     if (!p || !allowed(c, p, MM_SESSION_DISCOVER) ||
-        !allowed(c, p, write ? MM_SESSION_WRITE : MM_SESSION_READ) || (write ? !p->write : !p->read))
-        return fail(out, "Pipe unavailable.");
+        !allowed(c, p, write ? MM_SESSION_WRITE : MM_SESSION_READ) ||
+        (write ? !p->write : (!p->read_stream && !p->read)))
+        return fail(err, "Pipe unavailable.");
     if (write) {
         const cJSON *rows = MEMBER(req, "rows");
-        if (!rows_valid(rows, 128)) return fail(out, "Invalid write rows.");
-        if (!p->write(rows, out, p->user)) return false;
-        *data = cJSON_CreateString(out->data);
-        return *data != NULL;
+        if (!rows_valid(rows, 128)) return fail(err, "Invalid write rows.");
+        if (!p->write(rows, err, p->user)) return false;
+        if (err->truncated || err->failed || memchr(err->data, 0, err->len) ||
+            !mm_utf8_valid((const uint8_t *)err->data, err->len))
+            return fail(err, "Reply unavailable after execution.");
+        return reply_begin(s, frame_out, j, id, true) && mm_json_string_n(j, err->data, err->len);
     }
     int limit;
     const cJSON *begin = MEMBER(req, "begin"), *end = MEMBER(req, "end"), *params = MEMBER(req, "params");
     if (!integer(MEMBER(req, "limit"), 128, &limit) ||
         (begin && !scalar(begin)) || (end && !scalar(end)) || (params && !cJSON_IsNull(params) && !cJSON_IsObject(params)))
-        return fail(out, "Invalid read selection.");
+        return fail(err, "Invalid read selection.");
     if ((begin && !cJSON_IsNull(begin) && !(p->filters & MM_SESSION_FILTER_BEGIN)) ||
         (end && !cJSON_IsNull(end) && !(p->filters & MM_SESSION_FILTER_END)) ||
         (params && params->child && !(p->filters & MM_SESSION_FILTER_PARAMS)))
-        return fail(out, "Unsupported read selection.");
+        return fail(err, "Unsupported read selection.");
     for (const cJSON *param = params ? params->child : NULL; param; param = param->next) {
-        if (!*param->string) return fail(out, "Invalid read parameters.");
+        if (!*param->string) return fail(err, "Invalid read parameters.");
         if (cJSON_IsArray(param)) {
             for (const cJSON *arg = param->child; arg; arg = arg->next)
-                if (!scalar(arg)) return fail(out, "Invalid read parameters.");
-        } else if (!scalar(param)) return fail(out, "Invalid read parameters.");
+                if (!scalar(arg)) return fail(err, "Invalid read parameters.");
+        } else if (!scalar(param)) return fail(err, "Invalid read parameters.");
     }
-    *data = cJSON_CreateArray();
-    if (!*data) return fail(out, "Out of memory.");
-    if (!p->read(req, *data, out, p->user)) return false;
-    return rows_valid(*data, limit) || fail(out, "Read exceeded requested document bounds.");
+    if (p->read_stream) {
+        if (!reply_begin(s, frame_out, j, id, true) || !mm_json_array_begin(j))
+            return fail(err, "Reply exceeds budget or unavailable.");
+        if (!p->read_stream(req, j, err, p->user)) return false;
+        return mm_json_array_end(j);
+    }
+    cJSON *rows = cJSON_CreateArray();
+    if (!rows) return fail(err, "Out of memory.");
+    bool ok = p->read(req, rows, err, p->user);
+    if (ok && !rows_valid(rows, limit)) ok = fail(err, "Read exceeded requested document bounds.");
+    if (ok) ok = reply_begin(s, frame_out, j, id, true) && emit_cjson_rows(j, rows);
+    cJSON_Delete(rows);
+    return ok;
 }
 
 static bool fields(const cJSON *req, const char *const *extra)
@@ -354,7 +435,7 @@ static bool fields(const cJSON *req, const char *const *extra)
 }
 
 static bool execute(mm_device_session *s, const cJSON *req, const char *id, bool precise,
-                    cJSON **data, mm_action_output *out)
+                    mm_action_output *frame_out, mm_json *j, mm_action_output *err)
 {
     static const char *const page[] = {"offset", "limit", NULL}, *const line[] = {"line", NULL};
     static const char *const read[] = {"key", "limit", "begin", "end", "params", NULL};
@@ -362,16 +443,16 @@ static bool execute(mm_device_session *s, const cJSON *req, const char *id, bool
     const char *op = cJSON_GetStringValue(MEMBER(req, "op"));
     int version;
     if (!precise || !unambiguous(req) || !integer(MEMBER(req, "v"), 1, &version) || version != 1 || !op)
-        return fail(out, "Invalid or unsupported request.");
+        return fail(err, "Invalid or unsupported request.");
     const mm_device_session_config *c = s->config;
-    if (!c->allow_op || !c->allow_op(op, c->user)) return fail(out, "Operation unavailable.");
-    if (!strcmp(op, "catalog") && fields(req, page)) return catalog(s, req, id, data, out);
+    if (!c->allow_op || !c->allow_op(op, c->user)) return fail(err, "Operation unavailable.");
+    if (!strcmp(op, "catalog") && fields(req, page)) return catalog(s, req, id, frame_out, j, err);
     if ((!strcmp(op, "actions") && fields(req, empty)) ||
         ((!strcmp(op, "action") || !strcmp(op, "complete")) && fields(req, line)))
-        return named_actions(s, op, req, data, out);
-    if (!strcmp(op, "read") && fields(req, read)) return pipe_operation(c, req, false, data, out);
-    if (!strcmp(op, "write") && fields(req, write)) return pipe_operation(c, req, true, data, out);
-    return fail(out, "Unknown operation or fields.");
+        return named_actions(s, op, req, id, frame_out, j, err);
+    if (!strcmp(op, "read") && fields(req, read)) return pipe_operation(s, req, false, id, frame_out, j, err);
+    if (!strcmp(op, "write") && fields(req, write)) return pipe_operation(s, req, true, id, frame_out, j, err);
+    return fail(err, "Unknown operation or fields.");
 }
 
 bool mm_device_session_line(mm_device_session *s, const char *line, size_t n, mm_action_emit_fn emit, void *io)
@@ -389,22 +470,23 @@ bool mm_device_session_line(mm_device_session *s, const char *line, size_t n, mm
     const char *id = cJSON_GetStringValue(MEMBER(req, "id"));
     if (end != json + size || !cJSON_IsObject(req) || !valid_id(id)) { cJSON_Delete(req); return true; }
 
-    mm_action_output out;
-    mm_action_output_init(&out, s->line, sizeof s->line);
-    cJSON *data = NULL;
-    bool ok = execute(s, req, id, precise, &data, &out);
-    if (out.truncated || out.failed || memchr(out.data, 0, out.len) ||
-        !mm_utf8_valid((const uint8_t *)out.data, out.len)) {
-        ok = false;
-        mm_action_output_init(&out, s->line, sizeof s->line);
-        mm_action_puts(&out, "Reply unavailable after execution.");
+    mm_action_output err, frame_out;
+    mm_action_output_init(&err, s->line, sizeof s->line);
+    mm_json j;
+    mm_json_init(&j, NULL, 0);
+    bool ok = execute(s, req, id, precise, &frame_out, &j, &err);
+    size_t used = ok ? reply_finish(&frame_out, &j) : 0;
+    if (!used) {
+        const char *msg = "Operation failed.";
+        if (!ok && !err.truncated && !err.failed && err.len &&
+            !memchr(err.data, 0, err.len) && mm_utf8_valid((const uint8_t *)err.data, err.len)) {
+            msg = err.data;
+        } else if (ok) {
+            msg = "Reply exceeds budget or unavailable.";
+        }
+        if (reply_begin(s, &frame_out, &j, id, false) && mm_json_string(&j, msg))
+            used = reply_finish(&frame_out, &j);
     }
-    if (!ok) {
-        cJSON_Delete(data);
-        data = cJSON_CreateString(out.len ? out.data : "Operation failed.");
-    }
-    size_t used = data ? encode(s, id, ok, data) : 0;
-    cJSON_Delete(data);
     if (!used) {
         int length = snprintf(s->reply, sizeof s->reply,
             MM_SESSION_PREFIX "{\"v\":1,\"id\":\"%s\",\"ok\":false,\"error\":\"Reply exceeds budget or unavailable.\"}\n", id);

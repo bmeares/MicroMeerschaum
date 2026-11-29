@@ -11,7 +11,7 @@ extern "C" {
 
 /* Use the same limits in all translation units. The line length excludes its terminator. */
 #ifndef MM_VERSION
-#define MM_VERSION "0.2.1"
+#define MM_VERSION "0.3.0"
 #endif
 #ifndef MM_ACTION_MAX_LINE
 #define MM_ACTION_MAX_LINE 4224u
@@ -76,13 +76,18 @@ typedef bool (*mm_action_emit_fn)(const char *, size_t, void *);
 struct mm_action_output {
     char *data;
     size_t capacity, len;
-    bool truncated, failed;
+    bool truncated, failed, stream;
     mm_action_emit_fn emit;    /* optional flush destination */
     void *user;
 };
 void mm_action_output_init(mm_action_output *, char *data, size_t capacity);
+/* Auto-flushing streaming sink: writes flush through emit whenever the caller
+ * scratch buffer fills, never buffering whole replies on the stack. */
+void mm_action_stream_init(mm_action_output *, char *data, size_t capacity,
+                           mm_action_emit_fn emit, void *user);
 bool mm_action_write(mm_action_output *, const char *data, size_t len);
 bool mm_action_puts(mm_action_output *, const char *);
+bool mm_action_printf(mm_action_output *, const char *fmt, ...);
 bool mm_action_flush(mm_action_output *);
 
 typedef enum {

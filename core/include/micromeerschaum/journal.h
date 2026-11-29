@@ -3,6 +3,7 @@
 #define MICROMEERSCHAUM_JOURNAL_H
 
 #include <stdbool.h>
+#include "micromeerschaum/alloc.h"
 #include "micromeerschaum/protocol.h"
 
 #ifdef __cplusplus
@@ -10,8 +11,8 @@ extern "C" {
 #endif
 
 /* Serialize operations on each handle. Memory includes at most one cached
- * segment, one descriptor per published run and one interval per distinct
- * coverage range. The volume port additionally bounds the number of slots. */
+ * segment (zero cached segments on multi-medium journals), one descriptor per
+ * published run and one interval per distinct coverage range. */
 typedef struct mm_journal mm_journal;
 
 typedef enum {
@@ -47,6 +48,9 @@ typedef struct {
  * the supplied directory (16 active 4096-byte segments, keep-old). */
 mm_journal_status mm_journal_open(mm_journal **out, const char *directory,
                                   const mm_journal_config *config, bool create);
+mm_journal_status mm_journal_open_alloc(mm_journal **out, const char *directory,
+                                        const mm_journal_config *config,
+                                        const mm_allocator *allocator, bool create);
 typedef enum { MM_KEEP_OLD = 0, MM_KEEP_NEW = 1 } mm_retention;
 typedef struct {
     uint16_t segments;       /* 2..64 active segments, plus a preallocated spare. */
@@ -60,8 +64,100 @@ typedef struct {
 mm_journal_status mm_journal_open_volume(mm_journal **out, const char *path,
                                          const mm_journal_config *config,
                                          const mm_volume_options *options, bool create);
+mm_journal_status mm_journal_open_volume_alloc(mm_journal **out, const char *path,
+                                               const mm_journal_config *config,
+                                               const mm_volume_options *options,
+                                               const mm_allocator *allocator, bool create);
+
+/* Multi-medium segment-directory journal (e.g. primary SD + fallback flash).
+ * Reads stream directly from segment files without a whole-segment RAM cache. */
+#define MM_MULTI_MAX_MEDIA 2u
+
+typedef bool (*mm_free_space_fn)(void *ctx, uint64_t *total_bytes, uint64_t *free_bytes);
+
+typedef struct {
+    const char *dir;             /* Mounted segment directory path, or NULL if absent. */
+    size_t segment_bytes;        /* 512..1 MiB target limit per .mms segment file. */
+    uint8_t min_free_percent;    /* Retire oldest segments below this % free (0 = disabled). */
+    bool reclaim_confirmed;      /* Delete confirmed segments on mm_journal_reclaim(). */
+    bool expected;               /* True if medium slot exists even when unmounted. */
+    uint64_t card_id;            /* Opaque 64-bit medium identity (e.g. mm_card_id() from CID). */
+    mm_free_space_fn free_space; /* Optional free-space query callback. */
+    void *ctx;
+} mm_medium_config;
+
+/* Optional persistence hooks (e.g. ESP-IDF NVS) for floor, boot, sd_bad and acked.
+ * When NULL, multi-medium stores persist checksummed metadata in a file. */
+typedef struct {
+    bool (*get_u64)(void *ctx, const char *key, uint64_t *out);
+    bool (*set_u64)(void *ctx, const char *key, uint64_t value);
+    bool (*erase)(void *ctx, const char *key);
+    void *ctx;
+} mm_meta_store;
+
+typedef struct {
+    mm_medium_config media[MM_MULTI_MAX_MEDIA]; /* [0]=primary (SD), [1]=fallback (flash). */
+    size_t medium_count;                        /* 1 or 2. */
+    const mm_meta_store *meta;                  /* Optional NVS/metadata persistence hooks. */
+    const mm_allocator *allocator;              /* Optional allocator (e.g. PSRAM); NULL = libc. */
+    uint32_t failover_threshold;                /* Consecutive flush failures before failover (0 -> 3). */
+    uint32_t skip_waits;                        /* Retries before skipping unreadable medium (0 -> 3). */
+    uint64_t initial_floor;                     /* Minimum starting seq (0 -> 1). */
+    bool emit_gap_loss;                         /* Emit MM_LOSS_EVICTED on v1 retire/skip gaps. */
+} mm_multi_options;
+
+typedef struct {
+    size_t active_medium;     /* 0 = primary, 1 = fallback. */
+    bool primary_mounted;
+    bool fallback_mounted;
+    bool primary_held_off;    /* True while primary card CID matches persisted bad card. */
+    bool primary_ejected;
+    uint32_t boot;
+    uint64_t next_seq;
+    uint64_t confirmed;
+    uint64_t primary_through; /* Primary holds no seq past this (UINT64_MAX if active). */
+    uint64_t oldest_seq;
+    uint64_t segment_count;
+    uint64_t segment_bytes;
+    uint64_t retired_segments;
+    uint64_t write_errors;
+    uint64_t skipped_seqs;
+    uint32_t recovered_tail;
+} mm_multi_stats;
+
+typedef enum {
+    MM_EJECT_NO_CARD = 0,
+    MM_EJECT_NO_FALLBACK,
+    MM_EJECT_UNACKED,
+    MM_EJECT_EJECTED
+} mm_eject_result;
+
+typedef enum {
+    MM_MOUNT_NO_SLOT = 0,
+    MM_MOUNT_HOLD_OFF,
+    MM_MOUNT_JOURNAL
+} mm_mount_result;
+
+/* Pack an SD card CID's manufacturer, serial and date into a non-zero 64-bit ID. */
+uint64_t mm_card_id(int mfg_id, uint32_t serial, int date);
+
+mm_journal_status mm_journal_open_multi(mm_journal **out,
+                                        const mm_journal_config *config,
+                                        const mm_multi_options *options);
+/* Raise the persisted sequence floor for continuity with an existing server cursor.
+ * Next append begins at >= floor in a fresh segment (never creating an intra-segment gap). */
+mm_journal_status mm_journal_raise_floor(mm_journal *j, uint64_t floor);
+/* Hot-swap helpers for primary medium (e.g. SD card). */
+mm_eject_result mm_journal_eject_primary(mm_journal *j, bool force, uint64_t *unacked_out);
+mm_mount_result mm_journal_mount_primary(mm_journal *j, const char *dir, uint64_t card_id,
+                                         mm_free_space_fn free_space, void *free_ctx);
+/* Clear persisted bad-card hold-off mark; returns true if a mark was present. */
+bool mm_journal_trust_primary(mm_journal *j);
+bool mm_journal_multi_stats(const mm_journal *j, mm_multi_stats *out);
+
 void mm_journal_close(mm_journal *j);
 const mm_journal_config *mm_journal_config_get(const mm_journal *j);
+const mm_allocator *mm_journal_allocator_get(const mm_journal *j);
 /* A failed/uncertain commit requires reopening before reading or issuing receipts. */
 bool mm_journal_needs_reopen(const mm_journal *j);
 uint64_t mm_journal_prefix(const mm_journal *j);     /* Contiguous accounted-for prefix. */
@@ -111,12 +207,22 @@ mm_journal_status mm_journal_delivery_start(mm_journal *j, uint64_t from, uint64
 /* Caller authenticates the issuer. Origins verify the provisioned receipt.
  * Custodians verify the final destination and release up to their local prefix. */
 mm_journal_status mm_journal_confirm(mm_journal *j, const mm_receipt *receipt);
+/* Accept a verified MM_CUSTODY receipt from an authenticated relay for the same
+ * stream and destination, advancing the origin's confirmed cursor while direct
+ * destination uploads remain configured for MM_DESTINATION. */
+mm_journal_status mm_journal_confirm_custody(mm_journal *j, uint64_t authenticated_custodian,
+                                             const mm_receipt *receipt);
 /* Remove fully confirmed origin or custody segments. Destinations retain original records. */
 mm_journal_status mm_journal_reclaim(mm_journal *j);
 
 /* Tests may substitute a barrier that calls fsync(fd) or returns an error. */
 typedef int (*mm_journal_barrier)(int fd, void *context);
 void mm_journal_set_barrier(mm_journal *j, mm_journal_barrier barrier, void *context);
+
+/* Optional UTC microsecond clock for relay hop timestamps (defaults to 0). */
+typedef int64_t (*mm_journal_clock)(void *context);
+void mm_journal_set_clock(mm_journal *j, mm_journal_clock clock, void *context);
+int64_t mm_journal_now_us(const mm_journal *j);
 
 #ifdef __cplusplus
 }

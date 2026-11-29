@@ -8,6 +8,37 @@ use micromeerschaum::{Kind, Record, document};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 
+#[derive(Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum OutputFormat {
+    #[default]
+    Document,
+    Raw,
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Output {
     #[serde(deserialize_with = "crate::node_id")]
@@ -22,12 +53,14 @@ pub(crate) struct Output {
     instance: String,
     columns: BTreeMap<String, String>,
     dtypes: BTreeMap<String, String>,
+    #[serde(default)]
+    format: OutputFormat,
 }
 impl Output {
     fn identity(&self) -> String {
         json!([self.instance, self.connector, self.metric, self.location]).to_string()
     }
-    fn validate(&self) -> Outcome<()> {
+    pub(crate) fn validate(&self) -> Outcome<()> {
         micromeerschaum::check_key(self.key.as_bytes())?;
         if self.generation == 0
             || self.connector.is_empty()
@@ -48,7 +81,47 @@ impl Output {
         }
         Ok(())
     }
-    fn row(&self, record: Record) -> Outcome<Option<Value>> {
+    pub(crate) fn row(&self, record: Record) -> Outcome<Option<Value>> {
+        if self.format == OutputFormat::Raw {
+            let mut row = serde_json::Map::new();
+            let all = [
+                ("origin", json!(self.origin.to_string())),
+                ("generation", json!(self.generation.to_string())),
+                ("pipe_key", json!(self.key)),
+                ("seq", json!(record.seq)),
+                (
+                    "kind",
+                    json!(match record.kind {
+                        Kind::Data => "data",
+                        Kind::Loss => "loss",
+                    }),
+                ),
+                ("mono_us", json!(record.mono_us)),
+                ("boot", json!(record.boot)),
+                ("payload", json!(encode_base64(record.payload))),
+            ];
+            for (name, val) in all {
+                if let Some(dtype) = self.dtypes.get(name) {
+                    let coerced = match (name, dtype.as_str()) {
+                        ("origin", "int") => json!(self.origin),
+                        ("generation", "int") => json!(self.generation),
+                        _ => val,
+                    };
+                    row.insert(name.to_string(), coerced);
+                }
+            }
+            if self
+                .columns
+                .values()
+                .any(|name| row.get(name).is_none_or(Value::is_null))
+            {
+                return Err(Failure::Output(
+                    "Missing or null destination row key.".into(),
+                ));
+            }
+            return Ok(Some(Value::Object(row)));
+        }
+
         if record.kind == Kind::Loss {
             return Ok(None);
         }

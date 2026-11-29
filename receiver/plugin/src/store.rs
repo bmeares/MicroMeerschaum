@@ -249,6 +249,27 @@ pub(crate) async fn replay(
     }
 }
 
+pub(crate) async fn seed_stream(url: &str, id: &[u8], through: u64) -> Outcome<u64> {
+    let mut db = connection(url).await?;
+    let mut tx = lock_stream(url, &mut db, id).await?;
+    if through > 0 {
+        account(&mut tx, id, 1, through).await?;
+    }
+    let current = sqlx::query_scalar::<_, i64>("SELECT hi FROM mm_range WHERE stream=$1 AND lo=$2")
+        .bind(id)
+        .bind(number(1))
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(number(0));
+    sqlx::query("UPDATE mm_stream SET through_seq=$1 WHERE stream=$2")
+        .bind(current)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(sequence(current))
+}
+
 /// Local operator readout. Show outstanding materialization independently from delivery.
 pub(crate) async fn status(url: &str) -> Outcome<Vec<serde_json::Value>> {
     let mut db = connection(url).await?;

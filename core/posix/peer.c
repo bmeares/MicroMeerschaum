@@ -38,7 +38,7 @@ mm_journal_status mm_peer_batch(mm_journal *origin, uint64_t after, uint32_t max
             if (high > route.last) high = route.last;
         }
     }
-    if (relay) batch.hops[batch.hop_count++] = (mm_hop){config->issuer, 0, MM_TRANSPORT_BLE};
+    if (relay) batch.hops[batch.hop_count++] = (mm_hop){config->issuer, mm_journal_now_us(origin), MM_TRANSPORT_BLE};
     size_t offset = mm_v1_batch_header(out, cap, &batch);
     if (!offset) return MM_JOURNAL_TOO_SMALL;
     const size_t max_records_bytes = MM_JOURNAL_SEGMENT_MAX - MM_SEGMENT_HEADER_MAX;

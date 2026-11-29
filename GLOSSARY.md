@@ -107,3 +107,15 @@ An authorized relay’s durable acknowledgement that it has accepted responsibil
 **Destination receipt**
 
 A designated destination’s durable acknowledgement that it has accounted for a stream prefix. A peer device can be a destination. Materialization can take place later.
+
+**Flush window**
+
+The declared maximum period that accepted observations may remain in volatile memory before a buffered journal commits them to durable storage. Only committed records are visible to readers and delivery.
+
+**Sequence floor**
+
+A persisted lower bound on the next sequence number a device pipe will assign, preventing sequence reuse after a card swap, format, or recovery against an existing receiver cursor.
+
+**Medium hold-off**
+
+A persisted refusal to write new segments to a specific storage medium identity after repeated write failures, while still permitting reads of earlier segments up to the failover point.

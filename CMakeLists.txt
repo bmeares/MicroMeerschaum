@@ -6,8 +6,11 @@ endif()
 idf_component_register(
     SRCS "core/src/crc32.c" "core/src/wire.c" "core/src/record.c" "core/src/segment.c" "core/src/batch.c"
          "core/src/protocol.c" "core/src/document.c" "core/src/pipe.c" "core/src/gatt.c"
-         "core/src/actions.c" "core/src/action_shell.c" "core/src/pipe_actions.c"
-         "core/storage/journal.c" "core/storage/volume.c" "core/posix/peer.c" "core/shared/sender.c"
+         "core/src/alloc.c" "core/src/actions.c" "core/src/action_shell.c" "core/src/pipe_actions.c"
+         "core/src/json.c" "core/src/relay.c"
+         "core/storage/journal.c" "core/storage/volume.c" "core/storage/multi.c"
+         "core/storage/buffered.c" "core/storage/custody_store.c"
+         "core/posix/peer.c" "core/shared/sender.c" "ports/esp-idf/esp_alloc.c"
     INCLUDE_DIRS "core/include"
     PRIV_REQUIRES json esp_http_client mbedtls esp_hw_support esp_rom pthread bt
 )
@@ -26,6 +29,10 @@ endif()
 
 if(CONFIG_MICROMEERSCHAUM_NIMBLE)
     target_sources(${COMPONENT_LIB} PRIVATE "ports/esp-idf/nimble.c")
+endif()
+
+if(CONFIG_MICROMEERSCHAUM_NIMBLE_COC)
+    target_sources(${COMPONENT_LIB} PRIVATE "ports/esp-idf/nimble_coc.c")
 endif()
 
 if(CONFIG_MICROMEERSCHAUM_DEVICE_SESSION)

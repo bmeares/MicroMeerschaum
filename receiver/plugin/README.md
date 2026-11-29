@@ -95,6 +95,17 @@ pipe = mrsm.Pipe("weather", "chip_temperature", instance="sql:local")
 print(pipe.get_docs(limit=10))
 ```
 
+## Dynamic grants, cursor seeding and raw replay (v0.3.0)
+
+In addition to static per-stream `grants`, `plugins.micro` supports:
+
+- **`scope`** (default `"mm:ingest"`): override the required device-token scope (e.g. `"sra:ingest"` during a staged fleet migration).
+- **`dynamic_grants`**: authorize devices whose token label matches their origin (`"token_label_origin": "hex12"` or `"u64"`), optionally filtered by `"key_prefixes"`, plus relay authorization via static `"relay_groups"` and/or a generic `"relay_pipe"` lookup (`connector`, `metric`, `location`, `instance`, `id_column`, `group_column`, `active_null_column`, `order_column`).
+- **`mrsm micro receiver seed`**: initialize a stream's `durable_through` baseline from an external cursor (`origin`, `generation`, `key`, `through`) so migrated units resume with no gap and no re-upload storm.
+- **`format: "raw"` outputs**: set `"format": "raw"` on a replay output entry to materialize raw binary records (`origin`, `generation`, `pipe_key`, `seq`, `kind`, `mono_us`, `boot`, base64 `payload`) into an ordinary Meerschaum Pipe for sensor-specific parsers.
+
+Compatible with Meerschaum 5.1.7 and 5.2.0 (plugin ABI v1 unchanged; `micro:` pipe locks block 5.2.0 `LockOp::Flush` cleanly).
+
 ## Verify independently
 
 With Python, `mrsm` 5.1.7 and OpenSSL available, run these from the repository root. The second command starts and removes a disposable PostgreSQL 18 Docker container. Both runs install a freshly built library into a temporary Meerschaum root, provision scoped tokens, serve TLS on loopback and validate the server certificate.

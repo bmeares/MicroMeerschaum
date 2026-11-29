@@ -4,6 +4,7 @@
 
 mod batch;
 pub mod document;
+pub mod ingest;
 pub mod protocol;
 mod record;
 mod segment;

@@ -3,6 +3,7 @@
 #define MICROMEERSCHAUM_DEVICE_SESSION_H
 
 #include "micromeerschaum/actions.h"
+#include "micromeerschaum/json.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,6 +27,10 @@ typedef struct {
     bool (*write)(const struct cJSON *rows, mm_action_output *, void *);
     void *user;
     unsigned filters; /* supported read selections; zero for an unfiltered journal */
+    /* Optional zero-cJSON streaming read callback (preferred over read when set).
+     * rows is already inside an open JSON array bounded to the remaining frame
+     * budget; emit at most request's limit flat document objects using mm_json. */
+    bool (*read_stream)(const struct cJSON *request, mm_json *rows, mm_action_output *err, void *);
 } mm_session_pipe;
 
 typedef enum { MM_SESSION_DISCOVER, MM_SESSION_READ, MM_SESSION_WRITE } mm_session_access;

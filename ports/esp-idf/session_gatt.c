@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "micromeerschaum/session_gatt.h"
+#include "micromeerschaum/esp_alloc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -26,7 +27,11 @@ static uint64_t generation, job_generation;
 static ble_addr_t identity;
 static bool busy, discard;
 static size_t length;
-static char request[MM_SESSION_FRAME_MAX];
+/* Caller-placed or PSRAM-allocated frame buffer; no 4 KiB static internal .bss. */
+static char *request_buf;
+static size_t request_cap;
+static const mm_allocator *request_alloc;
+static bool request_owned;
 
 /* Only the worker writes these fields before posting to the host queue. The
  * host signals completion before the worker reuses the span. */
@@ -112,8 +117,8 @@ static int receive(uint16_t conn, uint16_t handle, struct ble_gatt_access_ctxt *
     if (owner != conn || ble_addr_cmp(&identity, &id)) result = BLE_ATT_ERR_INSUFFICIENT_AUTHOR;
     else if (busy) result = BLE_ATT_ERR_INSUFFICIENT_RES;
     else {
-        if (n > sizeof request - length) discard = true;
-        if (!discard) { memcpy(request + length, fragment, n); length += n; }
+        if (n > request_cap - length) discard = true;
+        if (!discard) { memcpy(request_buf + length, fragment, n); length += n; }
         if (lf) {
             if (discard) { discard = false; length = 0; }
             else {
@@ -205,7 +210,7 @@ static void run(void *unused)
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         bool released = false;
         if (current(job_owner, job_generation))
-            mm_device_session_line(session, request, length, emit, &released);
+            mm_device_session_line(session, request_buf, length, emit, &released);
         if (released) continue;
         portENTER_CRITICAL(&lock);
         length = 0;
@@ -214,23 +219,60 @@ static void run(void *unused)
     }
 }
 
-int mm_session_gatt_register(mm_device_session *s, mm_session_peer_fn allowed, void *user)
+int mm_session_gatt_register_ex(mm_device_session *s, mm_session_peer_fn allowed, void *user,
+                                const mm_session_gatt_options *options)
 {
     if (!s || !s->config || !allowed || session) return BLE_HS_EINVAL;
+    size_t stack = CONFIG_MICROMEERSCHAUM_SESSION_STACK;
+    UBaseType_t prio = tskIDLE_PRIORITY + 2;
+    request_buf = NULL;
+    request_cap = MM_SESSION_FRAME_MAX;
+    request_alloc = NULL;
+    request_owned = false;
+
+    if (options) {
+        if (options->request_buf) {
+            if (options->request_cap < MM_SESSION_FRAME_MAX) return BLE_HS_EINVAL;
+            request_buf = options->request_buf;
+            request_cap = options->request_cap;
+        } else {
+            request_alloc = options->allocator ? options->allocator : mm_esp_psram_prefer_allocator();
+        }
+        if (options->stack_bytes) stack = options->stack_bytes;
+        if (options->priority) prio = (UBaseType_t)options->priority;
+    } else {
+        request_alloc = mm_esp_psram_prefer_allocator();
+    }
+
+    if (!request_buf) {
+        request_buf = mm_alloc(request_alloc, request_cap);
+        if (!request_buf) return BLE_HS_ENOMEM;
+        request_owned = true;
+    }
+
     session = s;
     enroll = allowed;
     enroll_ctx = user;
     ble_npl_event_init(&notification, send_on_host, NULL);
     fragment_done = xSemaphoreCreateBinary();
-    int rc = fragment_done && xTaskCreate(run, "mm_session", CONFIG_MICROMEERSCHAUM_SESSION_STACK, NULL,
-                         tskIDLE_PRIORITY + 2, &worker) == pdPASS ? 0 : BLE_HS_ENOMEM;
+    int rc = fragment_done && xTaskCreate(run, "mm_session", stack, NULL, prio, &worker) == pdPASS
+                 ? 0
+                 : BLE_HS_ENOMEM;
     if (!rc) rc = ble_gatts_count_cfg(services);
     if (!rc) rc = ble_gatts_add_svcs(services);
     if (rc) {
         if (worker) { vTaskDelete(worker); worker = NULL; }
         if (fragment_done) { vSemaphoreDelete(fragment_done); fragment_done = NULL; }
         ble_npl_event_deinit(&notification);
+        if (request_owned) { mm_free(request_alloc, request_buf); }
+        request_buf = NULL;
+        request_owned = false;
         session = NULL;
     }
     return rc;
+}
+
+int mm_session_gatt_register(mm_device_session *s, mm_session_peer_fn allowed, void *user)
+{
+    return mm_session_gatt_register_ex(s, allowed, user, NULL);
 }
