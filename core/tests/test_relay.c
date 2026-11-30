@@ -4,6 +4,8 @@
 #include "micromeerschaum/peer.h"
 #include "micromeerschaum/relay.h"
 
+#include <dirent.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -223,7 +225,162 @@ static int test_durable_custody_reboot_and_drain(void)
     return 0;
 }
 
+static int cleanup_dir(const char *path)
+{
+    DIR *dir = opendir(path);
+    CHECK(dir != NULL);
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+        CHECK(unlinkat(dirfd(dir), ent->d_name, 0) == 0);
+    }
+    CHECK(closedir(dir) == 0);
+    CHECK(rmdir(path) == 0);
+    return 0;
+}
+
+static uint64_t read_le64(const uint8_t *p)
+{
+    uint64_t v = 0;
+    for (unsigned i = 0; i < 8u; i++) v |= ((uint64_t)p[i]) << (i * 8u);
+    return v;
+}
+
+static int auth_orphan_session(mm_relay_orphan *orphan, mm_journal *journal,
+                               uint64_t relay_id, uint64_t origin, uint64_t dest)
+{
+    const uint8_t psk[] = "site-secret-mesh-key-2026";
+    mm_relay_orphan_config o_cfg = {
+        .journal = journal,
+        .auth_mode = MM_RELAY_AUTH_PSK_HMAC,
+        .key = psk, .key_len = sizeof psk - 1u,
+        .hmac = test_hmac, .random = test_random,
+        .max_batch_bytes = 1024,
+        .allow_custody = true, .allow_destination = true,
+    };
+    mm_relay_client_config c_cfg = {
+        .relay_id = relay_id, .expected_origin = origin, .expected_dest = dest,
+        .auth_mode = MM_RELAY_AUTH_PSK_HMAC,
+        .key = psk, .key_len = sizeof psk - 1u,
+        .hmac = test_hmac, .random = test_random,
+        .volatile_exchange = dest_exchange,
+    };
+    mm_relay_client client;
+    CHECK(mm_relay_orphan_init(orphan, &o_cfg));
+    CHECK(mm_relay_client_init(&client, &c_cfg));
+
+    uint8_t hello_buf[256], auth_buf[256], welcome_buf[256];
+    mm_relay_frame hello = {.data = hello_buf, .cap = sizeof hello_buf};
+    mm_relay_frame auth = {.data = auth_buf, .cap = sizeof auth_buf};
+    mm_relay_frame welcome = {.data = welcome_buf, .cap = sizeof welcome_buf};
+
+    CHECK(mm_relay_orphan_hello(orphan, &hello) == MM_RELAY_ACT_SEND);
+    CHECK(hello.type == MM_RELAY_HELLO);
+    CHECK(mm_relay_client_handle(&client, hello.type, hello.data, hello.len, &auth) == MM_RELAY_ACT_SEND);
+    CHECK(auth.type == MM_RELAY_AUTH);
+    CHECK(mm_relay_orphan_handle(orphan, auth.type, auth.data, auth.len, &welcome) == MM_RELAY_ACT_SEND);
+    CHECK(welcome.type == MM_RELAY_WELCOME);
+    CHECK(orphan->authed && orphan->relay_id == relay_id);
+    return 0;
+}
+
+static int check_receipt_int64_max_guard_role(mm_receipt_role role)
+{
+    char org_dir[128] = "/tmp/mm-28-rel-guard-XXXXXX";
+    CHECK(mkdtemp(org_dir) != NULL);
+
+    const char *key = "walter\x1fradar\x1fld2450";
+    const uint64_t ORPHAN = 0x206ef1dcca28ULL;
+    const uint64_t RELAY  = 0x206ef1e29770ULL;
+    const uint64_t DEST   = 5460545ULL;
+    const uint64_t issuer = (role == MM_CUSTODY) ? RELAY : DEST;
+    const uint64_t limit  = (uint64_t)INT64_MAX;
+
+    mm_journal_config ocfg = {{ORPHAN, 7, key, strlen(key)}, MM_JOURNAL_ORIGIN, MM_DESTINATION, DEST, DEST, 0};
+    mm_multi_options mopt = {
+        .media = {{.dir = org_dir, .segment_bytes = 65536}},
+        .medium_count = 1,
+        .initial_floor = limit,
+    };
+    mm_journal *orphan_j = NULL;
+    CHECK(mm_journal_open_multi(&orphan_j, &ocfg, &mopt) == MM_JOURNAL_OK);
+
+    /* Append at INT64_MAX and INT64_MAX + 1 so high > INT64_MAX; this ensures
+     * rejecting INT64_MAX + 1 is enforced by the INT64_MAX guard rather than
+     * the journal's through > high check. */
+    uint8_t payload[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    uint64_t seq = 0;
+    CHECK(mm_journal_append(orphan_j, MM_KIND_DATA, 1000u, 1, payload, sizeof payload, &seq) == MM_JOURNAL_OK);
+    CHECK(seq == limit);
+    CHECK(mm_journal_append(orphan_j, MM_KIND_DATA, 2000u, 1, payload, sizeof payload, &seq) == MM_JOURNAL_OK);
+    CHECK(seq == limit + 1u);
+    CHECK(mm_journal_high(orphan_j) == limit + 1u);
+    CHECK(mm_journal_confirmed(orphan_j) == 0u);
+
+    const uint64_t rejected_values[2] = {limit + 1u, UINT64_MAX};
+    for (size_t i = 0; i < 2u; i++) {
+        mm_relay_orphan orphan;
+        CHECK(auth_orphan_session(&orphan, orphan_j, RELAY, ORPHAN, DEST) == 0);
+
+        mm_receipt rcpt = {
+            .stream = ocfg.stream,
+            .role = role,
+            .issuer = issuer,
+            .destination = DEST,
+            .through = rejected_values[i],
+        };
+        uint8_t rbuf[MM_RECEIPT_MAX];
+        size_t rlen = mm_receipt_encode(rbuf, sizeof rbuf, &rcpt);
+        CHECK(rlen > 0u);
+
+        uint8_t out_buf[64];
+        mm_relay_frame out = {.data = out_buf, .cap = sizeof out_buf};
+        mm_relay_action act = mm_relay_orphan_handle(&orphan, MM_RELAY_RECEIPT, rbuf, rlen, &out);
+        CHECK(act == MM_RELAY_ACT_SEND_CLOSE);
+        CHECK(out.type == MM_RELAY_ERROR);
+        CHECK(out.len == 1u);
+        CHECK(out.data[0] == MM_RELAY_ERR_REJECTED);
+        CHECK(mm_journal_confirmed(orphan_j) == 0u);
+    }
+
+    /* Boundary check: through == INT64_MAX is NOT rejected by the guard. */
+    mm_relay_orphan orphan_ok;
+    CHECK(auth_orphan_session(&orphan_ok, orphan_j, RELAY, ORPHAN, DEST) == 0);
+    mm_receipt ok_rcpt = {
+        .stream = ocfg.stream,
+        .role = role,
+        .issuer = issuer,
+        .destination = DEST,
+        .through = limit,
+    };
+    uint8_t ok_rbuf[MM_RECEIPT_MAX];
+    size_t ok_rlen = mm_receipt_encode(ok_rbuf, sizeof ok_rbuf, &ok_rcpt);
+    CHECK(ok_rlen > 0u);
+
+    uint8_t ok_out_buf[64];
+    mm_relay_frame ok_out = {.data = ok_out_buf, .cap = sizeof ok_out_buf};
+    mm_relay_action ok_act = mm_relay_orphan_handle(&orphan_ok, MM_RELAY_RECEIPT, ok_rbuf, ok_rlen, &ok_out);
+    CHECK(ok_act == MM_RELAY_ACT_SEND);
+    CHECK(ok_out.type == MM_RELAY_CONFIRMED);
+    CHECK(ok_out.len == 8u);
+    CHECK(read_le64(ok_out.data) == limit);
+    CHECK(mm_journal_confirmed(orphan_j) == limit);
+
+    mm_journal_close(orphan_j);
+    CHECK(cleanup_dir(org_dir) == 0);
+    return 0;
+}
+
+static int test_receipt_int64_max_guard(void)
+{
+    CHECK(check_receipt_int64_max_guard_role(MM_CUSTODY) == 0);
+    CHECK(check_receipt_int64_max_guard_role(MM_DESTINATION) == 0);
+    return 0;
+}
+
 int main(void)
 {
-    return test_durable_custody_reboot_and_drain();
+    if (test_durable_custody_reboot_and_drain() != 0) return 1;
+    if (test_receipt_int64_max_guard() != 0) return 1;
+    return 0;
 }
