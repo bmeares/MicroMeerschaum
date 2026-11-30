@@ -374,6 +374,41 @@ mm_journal_status mm_journal_read(mm_journal *j, uint64_t seq, uint8_t *out, siz
     return MM_JOURNAL_OK;
 }
 
+_Static_assert(sizeof(mm_journal *) <= sizeof(mm_journal_reader),
+               "mm_journal_reader too small for journal pointer");
+_Static_assert(_Alignof(mm_journal *) <= _Alignof(mm_journal_reader),
+               "mm_journal_reader alignment too weak for journal pointer");
+
+void mm_journal_reader_init(mm_journal_reader *r, mm_journal *j)
+{
+    if (!r) return;
+    memset(r, 0, sizeof *r);
+    memcpy(r, &j, sizeof j);
+}
+
+mm_journal_status mm_journal_reader_read(mm_journal_reader *r, uint64_t seq,
+                                         uint8_t *out, size_t cap, size_t *used)
+{
+    if (!used) return MM_JOURNAL_INVALID;
+    *used = 0;
+    if (!r || !seq || (!out && cap)) return MM_JOURNAL_INVALID;
+    mm_journal *j = NULL;
+    memcpy(&j, r, sizeof j);
+    if (!j) return MM_JOURNAL_INVALID;
+    if (j->uncertain) return MM_JOURNAL_UNCERTAIN;
+    if (j->multi) return mm_multi_reader_read(j->multi, r, seq, out, cap, used);
+    return mm_journal_read(j, seq, out, cap, used);
+}
+
+void mm_journal_reader_close(mm_journal_reader *r)
+{
+    if (!r) return;
+    mm_journal *j = NULL;
+    memcpy(&j, r, sizeof j);
+    if (j && j->multi) mm_multi_reader_close(j->multi, r);
+    memset(r, 0, sizeof *r);
+}
+
 mm_journal_status mm_journal_next(mm_journal *j, uint64_t from, uint64_t *seq)
 {
     if (!j || !from || !seq) return MM_JOURNAL_INVALID;
@@ -707,6 +742,12 @@ bool mm_journal_multi_stats(const mm_journal *j, mm_multi_stats *out)
     if (!j || !j->multi || !out) return false;
     mm_multi_stats_get(j->multi, out);
     return true;
+}
+
+bool mm_journal_multi_usage(const mm_journal *j, size_t medium_index, mm_multi_usage *out)
+{
+    if (!j || !j->multi || !out) return false;
+    return mm_multi_usage_get(j->multi, medium_index, out);
 }
 
 /* Internal hook for core/storage/buffered.c to flush pre-encoded runs directly. */

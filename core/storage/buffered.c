@@ -20,6 +20,7 @@ struct mm_buffered_journal {
     bool owns_buf;
     uint32_t flush_interval_ms;
     uint8_t high_water_percent;
+    bool emit_missed_loss;
 
     /* SPSC ring indices (1 byte kept free so head == tail means empty). */
     _Atomic size_t head;
@@ -76,6 +77,22 @@ mm_journal_status mm_buffered_open(mm_buffered_journal **out, mm_journal *journa
     const mm_journal_config *cfg = mm_journal_config_get(journal);
     if (cfg->mode != MM_JOURNAL_ORIGIN) return MM_JOURNAL_INVALID;
 
+    mm_multi *m = mm_journal_multi_handle(journal);
+    bool emit_missed_loss;
+    switch (options->missed_loss) {
+    case MM_BUFFERED_LOSS_INHERIT:
+        emit_missed_loss = m ? mm_multi_emit_gap_loss(m) : true;
+        break;
+    case MM_BUFFERED_LOSS_EMIT:
+        emit_missed_loss = true;
+        break;
+    case MM_BUFFERED_LOSS_SUPPRESS:
+        emit_missed_loss = false;
+        break;
+    default:
+        return MM_JOURNAL_INVALID;
+    }
+
     const mm_allocator *alloc = options->allocator ? options->allocator : mm_journal_allocator_get(journal);
     mm_buffered_journal *bj = mm_calloc(alloc, 1u, sizeof *bj);
     if (!bj) return MM_JOURNAL_NOMEM;
@@ -86,6 +103,7 @@ mm_journal_status mm_buffered_open(mm_buffered_journal **out, mm_journal *journa
     bj->high_water_percent = options->high_water_percent && options->high_water_percent <= 100u
                                  ? options->high_water_percent
                                  : 50u;
+    bj->emit_missed_loss = emit_missed_loss;
     if (options->ring_buf) {
         bj->buf = options->ring_buf;
         bj->owns_buf = false;
@@ -112,7 +130,6 @@ mm_journal_status mm_buffered_open(mm_buffered_journal **out, mm_journal *journa
     atomic_init(&bj->total_drops, 0u);
     atomic_init(&bj->flush_errors, 0u);
 
-    mm_multi *m = mm_journal_multi_handle(journal);
     if (m) {
         bj->producer_next_seq = mm_multi_next_seq(m);
         bj->default_boot = mm_multi_boot(m);
@@ -179,22 +196,25 @@ mm_journal_status mm_buffered_append(mm_buffered_journal *bj, mm_kind kind,
         return MM_JOURNAL_INVALID;
 
     /* If earlier samples were dropped on ring overflow, materialize MM_LOSS_MISSED
-     * before this new observation as soon as ring space permits. */
-    uint64_t drops = atomic_load_explicit(&bj->pending_drops, memory_order_relaxed);
-    if (drops > 0u) {
-        uint64_t floor = atomic_load_explicit(&bj->floor_wanted, memory_order_acquire);
-        uint64_t cand_seq = floor > bj->producer_next_seq ? floor : bj->producer_next_seq;
-        uint8_t loss_payload[MM_LOSS_SIZE];
-        mm_loss loss = {MM_LOSS_MISSED, drops, 0u};
-        if (mm_loss_encode(loss_payload, &loss, cand_seq) == MM_OK &&
-            push_wire_record(bj, MM_KIND_LOSS, mono_us, boot, loss_payload, MM_LOSS_SIZE, need_flush)) {
-            atomic_store_explicit(&bj->pending_drops, 0u, memory_order_relaxed);
+     * before this new observation as soon as ring space permits (when enabled). */
+    if (bj->emit_missed_loss) {
+        uint64_t drops = atomic_load_explicit(&bj->pending_drops, memory_order_relaxed);
+        if (drops > 0u) {
+            uint64_t floor = atomic_load_explicit(&bj->floor_wanted, memory_order_acquire);
+            uint64_t cand_seq = floor > bj->producer_next_seq ? floor : bj->producer_next_seq;
+            uint8_t loss_payload[MM_LOSS_SIZE];
+            mm_loss loss = {MM_LOSS_MISSED, drops, 0u};
+            if (mm_loss_encode(loss_payload, &loss, cand_seq) == MM_OK &&
+                push_wire_record(bj, MM_KIND_LOSS, mono_us, boot, loss_payload, MM_LOSS_SIZE, need_flush)) {
+                atomic_store_explicit(&bj->pending_drops, 0u, memory_order_relaxed);
+            }
         }
     }
 
     if (!push_wire_record(bj, kind, mono_us, boot, payload, len, need_flush)) {
         if (kind == MM_KIND_DATA) {
-            atomic_fetch_add_explicit(&bj->pending_drops, 1u, memory_order_relaxed);
+            if (bj->emit_missed_loss)
+                atomic_fetch_add_explicit(&bj->pending_drops, 1u, memory_order_relaxed);
             atomic_fetch_add_explicit(&bj->total_drops, 1u, memory_order_relaxed);
         }
         if (need_flush) *need_flush = true;
@@ -255,16 +275,13 @@ mm_journal_status mm_buffered_flush(mm_buffered_journal *bj)
             if (st != MM_JOURNAL_OK) return st;
             ring_read_at(bj->buf, bj->cap, tail, bj->scratch, run_bytes);
 
-            mm_multi_stats before_st;
-            mm_multi_stats_get(m, &before_st);
+            size_t active_before = mm_multi_active_medium(m);
             st = mm_multi_append_encoded(m, bj->scratch, run_bytes, first_seq, last_seq, first_boot);
             if (st != MM_JOURNAL_OK) {
                 atomic_fetch_add_explicit(&bj->flush_errors, 1u, memory_order_relaxed);
                 /* If the 3rd failure triggered failover to fallback, retry the exact
                  * same unconsumed ring bytes immediately onto fallback! */
-                mm_multi_stats after_st;
-                mm_multi_stats_get(m, &after_st);
-                if (after_st.active_medium != before_st.active_medium) {
+                if (mm_multi_active_medium(m) != active_before) {
                     st = mm_multi_append_encoded(m, bj->scratch, run_bytes, first_seq, last_seq, first_boot);
                 }
                 if (st != MM_JOURNAL_OK) return st;

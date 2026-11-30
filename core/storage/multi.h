@@ -19,6 +19,9 @@ mm_journal_status mm_multi_append_group(mm_multi *m, const mm_sample *rows, size
 mm_journal_status mm_multi_append_encoded(mm_multi *m, const uint8_t *records, size_t len,
                                           uint64_t first_seq, uint64_t last_seq, uint32_t boot);
 mm_journal_status mm_multi_read(mm_multi *m, uint64_t seq, uint8_t *out, size_t cap, size_t *used);
+mm_journal_status mm_multi_reader_read(mm_multi *m, mm_journal_reader *r, uint64_t seq,
+                                       uint8_t *out, size_t cap, size_t *used);
+void mm_multi_reader_close(mm_multi *m, mm_journal_reader *r);
 mm_journal_status mm_multi_next(mm_multi *m, uint64_t from, uint64_t *seq);
 mm_journal_status mm_multi_delivery_start(mm_multi *m, uint64_t from, uint64_t *seq);
 mm_journal_status mm_multi_confirm(mm_multi *m, const mm_receipt *receipt);
@@ -31,8 +34,11 @@ mm_mount_result mm_multi_mount_primary(mm_multi *m, const char *dir, uint64_t ca
                                        mm_free_space_fn free_space, void *free_ctx);
 bool mm_multi_trust_primary(mm_multi *m);
 void mm_multi_stats_get(const mm_multi *m, mm_multi_stats *out);
+bool mm_multi_usage_get(const mm_multi *m, size_t medium_index, mm_multi_usage *out);
 void mm_multi_set_barrier(mm_multi *m, mm_journal_barrier barrier, void *context);
 uint64_t mm_multi_next_seq(const mm_multi *m);
 uint32_t mm_multi_boot(const mm_multi *m);
+size_t mm_multi_active_medium(const mm_multi *m);
+bool mm_multi_emit_gap_loss(const mm_multi *m);
 
 #endif

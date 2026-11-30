@@ -286,10 +286,127 @@ static void grouped_transfer(void)
     remove_node(&b);
 }
 
+static int fail_all_sync(int fd, void *context)
+{
+    (void)fd;
+    *(bool *)context = true;
+    errno = EIO;
+    return -1;
+}
+
+static void reader_directory_and_uncertain(void)
+{
+    CHECK(sizeof(mm_journal_reader) <= 72u);
+
+    node a;
+    provision(&a, stream);
+    for (uint64_t i = 1; i <= 4; ++i) add_reading(&a, i);
+
+    /* Confirm and reclaim seq 1..2 so seq 1..2 become NOT_FOUND while 3..4 remain. */
+    mm_receipt rcpt = {stream.stream, stream.role, stream.issuer, stream.destination, 2};
+    CHECK(mm_journal_confirm(a.journal, &rcpt) == MM_JOURNAL_OK);
+    CHECK(mm_journal_reclaim(a.journal) == MM_JOURNAL_OK);
+
+    mm_journal_reader r;
+    mm_journal_reader_init(&r, a.journal);
+    uint8_t buf[128];
+    size_t used = 99;
+    CHECK(mm_journal_reader_read(&r, 1, buf, sizeof buf, &used) == MM_JOURNAL_NOT_FOUND && used == 0);
+    CHECK(mm_journal_reader_read(&r, 2, buf, sizeof buf, &used) == MM_JOURNAL_NOT_FOUND && used == 0);
+
+    for (uint64_t s = 3; s <= 4; ++s) {
+        size_t need = 0;
+        CHECK(mm_journal_reader_read(&r, s, NULL, 0, &need) == MM_JOURNAL_TOO_SMALL);
+        CHECK(need == MM_RECORD_HEADER_SIZE + 4u);
+        CHECK(mm_journal_reader_read(&r, s, buf, need - 1u, &need) == MM_JOURNAL_TOO_SMALL);
+        CHECK(need == MM_RECORD_HEADER_SIZE + 4u);
+        CHECK(mm_journal_reader_read(&r, s, buf, need, &used) == MM_JOURNAL_OK && used == need);
+        mm_record rec;
+        size_t consumed = 0;
+        CHECK(mm_record_decode(buf, used, &rec, &consumed) == MM_OK && rec.seq == s);
+    }
+    CHECK(mm_journal_reader_read(&r, 5, buf, sizeof buf, &used) == MM_JOURNAL_NOT_FOUND && used == 0);
+
+    /* Trigger MM_JOURNAL_UNCERTAIN via failed directory sync; reader must report UNCERTAIN. */
+    bool failed = false;
+    mm_journal_set_barrier(a.journal, fail_directory_sync, &failed);
+    uint64_t seq = 0;
+    CHECK(mm_journal_append(a.journal, MM_KIND_DATA, 200, 2, "22.0", 4, &seq) == MM_JOURNAL_UNCERTAIN);
+    CHECK(failed && mm_journal_needs_reopen(a.journal));
+    CHECK(mm_journal_reader_read(&r, 3, buf, sizeof buf, &used) == MM_JOURNAL_UNCERTAIN && used == 0);
+    mm_journal_reader_close(&r);
+    mm_journal_reader_close(&r);
+
+    mm_journal_reader r2;
+    mm_journal_reader_init(&r2, a.journal);
+    CHECK(mm_journal_reader_read(&r2, 3, buf, sizeof buf, &used) == MM_JOURNAL_UNCERTAIN && used == 0);
+    mm_journal_reader_close(&r2);
+
+    reopen_node(&a);
+    mm_journal_reader_init(&r, a.journal);
+    CHECK(mm_journal_reader_read(&r, 3, buf, sizeof buf, &used) == MM_JOURNAL_OK);
+    mm_journal_reader_close(&r);
+    remove_node(&a);
+}
+
+static void reader_volume_and_uncertain(void)
+{
+    char dir[] = "/tmp/mm-delivery-vol-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    char path[128];
+    CHECK(snprintf(path, sizeof path, "%s/pipe.mm", dir) > 0);
+
+    const mm_volume_options opt = {2, 512, MM_KEEP_NEW};
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_volume(&j, path, &stream, &opt, true) == MM_JOURNAL_OK);
+
+    /* Append 3 single-record segments into 2 active slots: seq 1 is evicted,
+     * seq 2, 3, and eviction record 4 remain readable across 2 volume slots. */
+    uint64_t seq = 0;
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 10, 1, "aa", 2, &seq) == MM_JOURNAL_OK && seq == 1);
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 20, 1, "bb", 2, &seq) == MM_JOURNAL_OK && seq == 2);
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 30, 1, "cc", 2, &seq) == MM_JOURNAL_OK && seq == 3);
+    CHECK(mm_journal_high(j) == 4);
+
+    mm_journal_reader r;
+    mm_journal_reader_init(&r, j);
+    uint8_t buf[128];
+    size_t used = 99;
+    CHECK(mm_journal_reader_read(&r, 1, buf, sizeof buf, &used) == MM_JOURNAL_NOT_FOUND && used == 0);
+    for (uint64_t s = 2; s <= 4; ++s) {
+        size_t need = 0;
+        CHECK(mm_journal_reader_read(&r, s, buf, 8, &need) == MM_JOURNAL_TOO_SMALL);
+        CHECK(need >= MM_RECORD_HEADER_SIZE);
+        CHECK(mm_journal_reader_read(&r, s, buf, need, &used) == MM_JOURNAL_OK && used == need);
+        mm_record rec;
+        size_t consumed = 0;
+        CHECK(mm_record_decode(buf, used, &rec, &consumed) == MM_OK && rec.seq == s);
+    }
+    CHECK(mm_journal_reader_read(&r, 5, buf, sizeof buf, &used) == MM_JOURNAL_NOT_FOUND && used == 0);
+
+    /* mm_peer_batch over MMJV volume works via mm_journal_reader. */
+    CHECK(mm_peer_batch(j, 1, 10, batch, sizeof batch, &batch_len) == MM_JOURNAL_OK && batch_len > 0);
+
+    /* Trigger MM_JOURNAL_UNCERTAIN on volume -> reader returns MM_JOURNAL_UNCERTAIN. */
+    bool failed = false;
+    mm_journal_set_barrier(j, fail_all_sync, &failed);
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 40, 1, "dd", 2, &seq) == MM_JOURNAL_UNCERTAIN);
+    CHECK(failed && mm_journal_needs_reopen(j));
+    CHECK(mm_journal_reader_read(&r, 2, buf, sizeof buf, &used) == MM_JOURNAL_UNCERTAIN && used == 0);
+    mm_journal_reader_close(&r);
+    mm_journal_reader_close(&r);
+
+    mm_journal_close(j);
+    CHECK(unlink(path) == 0);
+    CHECK(rmdir(dir) == 0);
+}
+
 int main(void)
 {
     delivery();
     declared_loss();
     grouped_transfer();
+    reader_directory_and_uncertain();
+    reader_volume_and_uncertain();
     return 0;
 }

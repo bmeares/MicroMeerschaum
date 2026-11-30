@@ -103,7 +103,11 @@ typedef struct {
     uint32_t failover_threshold;                /* Consecutive flush failures before failover (0 -> 3). */
     uint32_t skip_waits;                        /* Retries before skipping unreadable medium (0 -> 3). */
     uint64_t initial_floor;                     /* Minimum starting seq (0 -> 1). */
-    bool emit_gap_loss;                         /* Emit MM_LOSS_EVICTED on v1 retire/skip gaps. */
+    bool emit_gap_loss;                         /* Emit synthesized v1 MM_LOSS_EVICTED records on
+                                                 * multi-medium retire/skip gaps; also inherited by
+                                                 * mm_buffered_options.missed_loss
+                                                 * (MM_BUFFERED_LOSS_INHERIT) to gate MM_LOSS_MISSED
+                                                 * on buffered ring overflow. */
 } mm_multi_options;
 
 typedef struct {
@@ -118,11 +122,13 @@ typedef struct {
     uint64_t primary_through; /* Primary holds no seq past this (UINT64_MAX if active). */
     uint64_t oldest_seq;
     uint64_t segment_count;
-    uint64_t segment_bytes;
+    uint64_t segment_bytes;   /* Always 0 from O(1) mm_journal_multi_stats(); use mm_journal_multi_usage(). */
     uint64_t retired_segments;
     uint64_t write_errors;
     uint64_t skipped_seqs;
     uint32_t recovered_tail;
+    uint64_t high;            /* Highest durably committed sequence number. */
+    uint32_t primary_failures;/* Consecutive primary write failures toward failover_threshold. */
 } mm_multi_stats;
 
 typedef enum {
@@ -151,9 +157,20 @@ mm_journal_status mm_journal_raise_floor(mm_journal *j, uint64_t floor);
 mm_eject_result mm_journal_eject_primary(mm_journal *j, bool force, uint64_t *unacked_out);
 mm_mount_result mm_journal_mount_primary(mm_journal *j, const char *dir, uint64_t card_id,
                                          mm_free_space_fn free_space, void *free_ctx);
+typedef struct {
+    uint64_t segment_count;
+    uint64_t segment_bytes;
+    uint64_t oldest_seq;
+    uint64_t newest_seq;
+} mm_multi_usage;
+
 /* Clear persisted bad-card hold-off mark; returns true if a mark was present. */
 bool mm_journal_trust_primary(mm_journal *j);
+/* O(1) snapshot of multi-medium journal state (zero filesystem I/O; leaves
+ * segment_bytes = 0). Call mm_journal_multi_usage() for exact on-disk bytes. */
 bool mm_journal_multi_stats(const mm_journal *j, mm_multi_stats *out);
+/* Explicit directory + stat() scan returning exact on-disk usage for one mounted medium. */
+bool mm_journal_multi_usage(const mm_journal *j, size_t medium_index, mm_multi_usage *out);
 
 void mm_journal_close(mm_journal *j);
 const mm_journal_config *mm_journal_config_get(const mm_journal *j);
@@ -200,6 +217,18 @@ mm_journal_status mm_journal_ingest(mm_journal *j, const uint8_t *records, size_
  * is covered by a loss declaration. TOO_SMALL sets *used to the required size. */
 mm_journal_status mm_journal_read(mm_journal *j, uint64_t seq, uint8_t *out,
                                   size_t cap, size_t *used);
+
+/* Streaming reader handle keeping one segment file open across consecutive
+ * sequence reads. Caller-owned (zero heap). Do not mutate or close j while
+ * a reader is open; always call mm_journal_reader_close() when finished. */
+typedef struct {
+    uint64_t _opaque[9]; /* Internal state (<= 72 B on 64-bit). */
+} mm_journal_reader;
+
+void mm_journal_reader_init(mm_journal_reader *r, mm_journal *j);
+mm_journal_status mm_journal_reader_read(mm_journal_reader *r, uint64_t seq,
+                                         uint8_t *out, size_t cap, size_t *used);
+void mm_journal_reader_close(mm_journal_reader *r);
 /* First retained record at or above from. NOT_FOUND when none remains. */
 mm_journal_status mm_journal_next(mm_journal *j, uint64_t from, uint64_t *seq);
 /* Select an original or the retained declaration accounting for a gap. */

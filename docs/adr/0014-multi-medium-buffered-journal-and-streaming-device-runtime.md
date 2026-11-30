@@ -58,7 +58,7 @@ Keep `MMJV` single-file volumes (`mm_journal_open_volume`) for small fixed-budge
 
 Layer a lock-free SPSC ring (`mm_ring`, C11 atomics, caller-placed in PSRAM, e.g. 1 MiB) in front of `mm_journal`:
 
-- Producers call non-blocking `mm_buffered_append()` from acquisition tasks (~335 B/s sustained). On ring overflow, increment a missed counter and emit `MM_LOSS_MISSED` once space returns.
+- Producers call non-blocking `mm_buffered_append()` from acquisition tasks (~335 B/s sustained). On ring overflow, increment a missed counter and emit `MM_LOSS_MISSED` once space returns. As of `v0.3.2`, `MM_LOSS_MISSED` emission is gated via `mm_buffered_options.missed_loss` (default `MM_BUFFERED_LOSS_INHERIT`, inheriting `mm_multi_options.emit_gap_loss` on multi-medium journals and emitting on single-medium journals).
 - `mm_buffered_flush()` drains whole contiguous-sequence spans to the active segment, calls `fsync`, updates the persisted sequence floor, and advances the ring read index **only after durable commit**—preserving buffered records across SD write failure and failover to flash.
 - A declared flush period (e.g. 30 s) and high-water trigger (e.g. 50% ring fill) define the power-loss window; callers drive `mm_buffered_flush()` from their own writer task (keeping control of core pinning, priority, WDT reset and PM CPU locks) or use an optional ESP-IDF FreeRTOS helper.
 
