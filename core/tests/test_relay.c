@@ -858,11 +858,17 @@ typedef struct {
     size_t allocs;
     size_t frees;
     size_t live;
+    bool fail_armed;
+    size_t succeed_remaining;
 } counting_alloc_ctx;
 
 static void *counting_alloc_fn(void *ctx, size_t size)
 {
     counting_alloc_ctx *c = ctx;
+    if (c->fail_armed) {
+        if (c->succeed_remaining == 0u) return NULL;
+        c->succeed_remaining--;
+    }
     void *p = malloc(size);
     if (p) {
         c->allocs++;
@@ -880,6 +886,10 @@ static void *counting_realloc_fn(void *ctx, void *ptr, size_t size)
         c->frees++;
         c->live--;
         return NULL;
+    }
+    if (c->fail_armed) {
+        if (c->succeed_remaining == 0u) return NULL;
+        c->succeed_remaining--;
     }
     return realloc(ptr, size);
 }
@@ -980,6 +990,289 @@ static int test_custody_prune_drained_and_allocator(void)
     return 0;
 }
 
+static int test_custody_uncertain_slot_not_evicted_or_pruned(void)
+{
+    char cust_dir[128] = "/tmp/mm-28-uncertain-XXXXXX";
+    CHECK(mkdtemp(cust_dir) != NULL);
+
+    const char *key = "walter\x1fradar\x1fld2450";
+    const size_t key_len = strlen(key);
+    const uint64_t ORIG_A = 0x3001ULL;
+    const uint64_t ORIG_B = 0x3002ULL;
+    const uint64_t RELAY  = 0x206ef1e29770ULL;
+    const uint64_t DEST   = 5460545ULL;
+
+    const mm_stream st_a = {ORIG_A, 1u, key, key_len};
+    const mm_stream st_b = {ORIG_B, 1u, key, key_len};
+
+    char path_a[256];
+    format_slot_mmv(path_a, cust_dir, &st_a);
+
+    counting_alloc_ctx actx = {0};
+    mm_allocator alloc = {counting_alloc_fn, counting_realloc_fn, counting_free_fn, &actx};
+
+    mm_custody_store *store = NULL;
+    mm_custody_options copt = {
+        .relay_id = RELAY, .destination = DEST, .max_streams = 1,
+        .volume = {.segments = 8, .segment_bytes = 4096, .retention = MM_KEEP_OLD},
+        .allocator = &alloc,
+    };
+    CHECK(mm_custody_open(&store, cust_dir, &copt) == MM_JOURNAL_OK);
+
+    uint8_t batch[512], reply[MM_RECEIPT_MAX];
+    size_t blen = 0, rlen = 0;
+
+    /* Create slot A with an empty query (confirmed == 0, high == 0, segments unallocated). */
+    blen = build_test_batch(batch, sizeof batch, &st_a, DEST, 0u, 0u, 0u, NULL);
+    CHECK(blen > 0u);
+    CHECK(mm_custody_receive(store, ORIG_A, batch, blen, reply, sizeof reply, &rlen) == MM_JOURNAL_OK);
+    CHECK(access(path_a, F_OK) == 0);
+
+    /* Allow route staging allocation (1), then fail remember()'s segment index growth
+     * after mm_volume_publish() has already committed [1..3] on disk -> UNCERTAIN
+     * while in-memory confirmed == 0 and high == 0. */
+    blen = build_test_batch(batch, sizeof batch, &st_a, DEST, 1u, 3u, 0u, NULL);
+    CHECK(blen > 0u);
+    actx.fail_armed = true;
+    actx.succeed_remaining = 1u;
+    mm_journal_status st = mm_custody_receive(store, ORIG_A, batch, blen, reply, sizeof reply, &rlen);
+    actx.fail_armed = false;
+    CHECK(st == MM_JOURNAL_UNCERTAIN);
+
+    /* Uncertain slot MUST NOT be pruned even though in-memory confirmed == high == 0. */
+    CHECK(mm_custody_prune_drained(store) == 0u);
+    CHECK(mm_custody_stream_count(store) == 1u);
+    CHECK(access(path_a, F_OK) == 0);
+
+    /* Uncertain slot MUST NOT be evicted when max_streams is reached by another origin. */
+    blen = build_test_batch(batch, sizeof batch, &st_b, DEST, 1u, 2u, 0u, NULL);
+    CHECK(blen > 0u);
+    CHECK(mm_custody_receive(store, ORIG_B, batch, blen, reply, sizeof reply, &rlen) == MM_JOURNAL_FULL);
+    CHECK(mm_custody_stream_count(store) == 1u);
+    CHECK(access(path_a, F_OK) == 0);
+
+    /* Reopen custody store: published records [1..3] survive and drain cleanly. */
+    mm_custody_close(store);
+    store = NULL;
+    CHECK(actx.live == 0u);
+
+    CHECK(mm_custody_open(&store, cust_dir, &copt) == MM_JOURNAL_OK);
+    CHECK(mm_custody_stream_count(store) == 1u);
+    CHECK(mm_custody_pending_records(store) == 3u);
+
+    multi_dest_ctx md = {.dest_id = DEST, .deny_origin = 0u, .batches = 0u};
+    uint8_t lte_buf[2048];
+    mm_custody_drain_result dres = {0};
+    CHECK(mm_custody_drain(store, multi_dest_exchange, &md, lte_buf, sizeof lte_buf, 10, &dres) == MM_JOURNAL_OK);
+    CHECK(dres.streams_drained == 1u && dres.records_confirmed == 3u);
+    CHECK(mm_custody_pending_records(store) == 0u);
+
+    mm_custody_close(store);
+    CHECK(actx.live == 0u && actx.allocs == actx.frees);
+    CHECK(cleanup_dir(cust_dir) == 0);
+    return 0;
+}
+
+static size_t build_single_record_batch(uint8_t *out, size_t cap, const mm_stream *stream,
+                                        uint64_t dest, mm_kind kind, uint64_t seq,
+                                        const uint8_t *payload, uint32_t payload_len)
+{
+    mm_v1_batch hdr = {
+        .stream = *stream,
+        .destination = dest,
+        .hop_count = 0u,
+        .count = 1u,
+    };
+    size_t off = mm_v1_batch_header(out, cap, &hdr);
+    if (!off || off + MM_RECORD_HEADER_SIZE + payload_len > cap) return 0u;
+    if (mm_record_header(out + off, kind, seq, seq * 10u, 1u, payload, payload_len) != MM_OK)
+        return 0u;
+    off += MM_RECORD_HEADER_SIZE;
+    if (payload_len) memcpy(out + off, payload, payload_len);
+    off += payload_len;
+    return off;
+}
+
+static int test_custody_prevalidate_oversized_and_bad_loss(void)
+{
+    char cust_dir[128] = "/tmp/mm-28-preval2-XXXXXX";
+    CHECK(mkdtemp(cust_dir) != NULL);
+
+    const char *key = "walter\x1fradar\x1fld2450";
+    const size_t key_len = strlen(key);
+    const uint64_t ORIG_A = 0x4001ULL;
+    const uint64_t ORIG_B = 0x4002ULL;
+    const uint64_t RELAY  = 0x206ef1e29770ULL;
+    const uint64_t DEST   = 5460545ULL;
+
+    const mm_stream st_a = {ORIG_A, 1u, key, key_len};
+    const mm_stream st_b = {ORIG_B, 1u, key, key_len};
+
+    char path_a[256], path_b[256];
+    format_slot_mmv(path_a, cust_dir, &st_a);
+    format_slot_mmv(path_b, cust_dir, &st_b);
+
+    mm_custody_store *store = NULL;
+    mm_custody_options copt = {
+        .relay_id = RELAY, .destination = DEST, .max_streams = 1,
+        .volume = {.segments = 8, .segment_bytes = 512, .retention = MM_KEEP_OLD},
+    };
+    CHECK(mm_custody_open(&store, cust_dir, &copt) == MM_JOURNAL_OK);
+
+    uint8_t batch[1024], reply[MM_RECEIPT_MAX];
+    size_t blen = 0, rlen = 0;
+    mm_receipt rcpt;
+
+    /* 480 B payload + 32 B record header = 512 B > 512 - (28 + key_len). */
+    uint8_t big_payload[480];
+    memset(big_payload, 0xAB, sizeof big_payload);
+    /* Malformed MM_KIND_LOSS payload: wrong length (4 B != MM_LOSS_SIZE) and invalid fields. */
+    uint8_t bad_loss_payload[MM_LOSS_SIZE];
+    memset(bad_loss_payload, 0, sizeof bad_loss_payload);
+    bad_loss_payload[0] = (uint8_t)MM_LOSS_EVICTED;
+    /* first = 0 (invalid) and last = 0 (invalid for evicted). */
+
+    /* 1. On empty store: oversized & malformed loss batches MUST NOT create a slot. */
+    blen = build_single_record_batch(batch, sizeof batch, &st_a, DEST, MM_KIND_DATA,
+                                     100u, big_payload, (uint32_t)sizeof big_payload);
+    CHECK(blen > 0u);
+    CHECK(mm_custody_receive(store, ORIG_A, batch, blen, reply, sizeof reply, &rlen) == MM_JOURNAL_TOO_SMALL);
+    CHECK(rlen == 0u && mm_custody_stream_count(store) == 0u && access(path_a, F_OK) != 0);
+
+    blen = build_single_record_batch(batch, sizeof batch, &st_a, DEST, MM_KIND_LOSS,
+                                     100u, bad_loss_payload, (uint32_t)sizeof bad_loss_payload);
+    CHECK(blen > 0u);
+    CHECK(mm_custody_receive(store, ORIG_A, batch, blen, reply, sizeof reply, &rlen) == MM_JOURNAL_INVALID);
+    CHECK(rlen == 0u && mm_custody_stream_count(store) == 0u && access(path_a, F_OK) != 0);
+
+    /* Populate slot A with [1..3] and drain so slot A is idle/drained at confirmed == high == 3. */
+    blen = build_test_batch(batch, sizeof batch, &st_a, DEST, 1u, 3u, 0u, NULL);
+    CHECK(blen > 0u);
+    CHECK(mm_custody_receive(store, ORIG_A, batch, blen, reply, sizeof reply, &rlen) == MM_JOURNAL_OK);
+    CHECK(mm_receipt_decode(reply, rlen, &rcpt) == MM_OK && rcpt.through == 3u);
+
+    multi_dest_ctx md = {.dest_id = DEST, .deny_origin = 0u, .batches = 0u};
+    uint8_t lte_buf[2048];
+    mm_custody_drain_result dres = {0};
+    CHECK(mm_custody_drain(store, multi_dest_exchange, &md, lte_buf, sizeof lte_buf, 10, &dres) == MM_JOURNAL_OK);
+    CHECK(dres.records_confirmed == 3u && mm_custody_pending_records(store) == 0u);
+
+    /* 2. Oversized & malformed loss batches for ORIG_B MUST NOT evict drained slot A. */
+    blen = build_single_record_batch(batch, sizeof batch, &st_b, DEST, MM_KIND_DATA,
+                                     1u, big_payload, (uint32_t)sizeof big_payload);
+    CHECK(blen > 0u);
+    CHECK(mm_custody_receive(store, ORIG_B, batch, blen, reply, sizeof reply, &rlen) == MM_JOURNAL_TOO_SMALL);
+    CHECK(rlen == 0u && mm_custody_stream_count(store) == 1u);
+    CHECK(access(path_a, F_OK) == 0 && access(path_b, F_OK) != 0);
+
+    blen = build_single_record_batch(batch, sizeof batch, &st_b, DEST, MM_KIND_LOSS,
+                                     1u, bad_loss_payload, (uint32_t)sizeof bad_loss_payload);
+    CHECK(blen > 0u);
+    CHECK(mm_custody_receive(store, ORIG_B, batch, blen, reply, sizeof reply, &rlen) == MM_JOURNAL_INVALID);
+    CHECK(rlen == 0u && mm_custody_stream_count(store) == 1u);
+    CHECK(access(path_a, F_OK) == 0 && access(path_b, F_OK) != 0);
+
+    /* 3. Oversized batch at seq 100 on idle drained slot A MUST NOT advance anchored floor to 99. */
+    blen = build_single_record_batch(batch, sizeof batch, &st_a, DEST, MM_KIND_DATA,
+                                     100u, big_payload, (uint32_t)sizeof big_payload);
+    CHECK(blen > 0u);
+    CHECK(mm_custody_receive(store, ORIG_A, batch, blen, reply, sizeof reply, &rlen) == MM_JOURNAL_TOO_SMALL);
+    CHECK(rlen == 0u && mm_custody_pending_records(store) == 0u);
+
+    /* Subsequent earlier-sequence batch [4..5] (<= 99) MUST still be ingested, not skipped! */
+    blen = build_test_batch(batch, sizeof batch, &st_a, DEST, 4u, 5u, 0u, NULL);
+    CHECK(blen > 0u);
+    CHECK(mm_custody_receive(store, ORIG_A, batch, blen, reply, sizeof reply, &rlen) == MM_JOURNAL_OK);
+    CHECK(mm_receipt_decode(reply, rlen, &rcpt) == MM_OK && rcpt.through == 5u);
+    CHECK(mm_custody_pending_records(store) == 2u);
+
+    dres = (mm_custody_drain_result){0};
+    CHECK(mm_custody_drain(store, multi_dest_exchange, &md, lte_buf, sizeof lte_buf, 10, &dres) == MM_JOURNAL_OK);
+    CHECK(dres.records_confirmed == 2u && mm_custody_pending_records(store) == 0u);
+
+    /* 4. Malformed MM_KIND_LOSS batch at seq 200 on idle drained slot A MUST NOT advance floor to 199. */
+    blen = build_single_record_batch(batch, sizeof batch, &st_a, DEST, MM_KIND_LOSS,
+                                     200u, bad_loss_payload, (uint32_t)sizeof bad_loss_payload);
+    CHECK(blen > 0u);
+    CHECK(mm_custody_receive(store, ORIG_A, batch, blen, reply, sizeof reply, &rlen) == MM_JOURNAL_INVALID);
+    CHECK(rlen == 0u && mm_custody_pending_records(store) == 0u);
+
+    /* Subsequent earlier-sequence batch [6..7] (<= 199) MUST still be ingested, not skipped! */
+    blen = build_test_batch(batch, sizeof batch, &st_a, DEST, 6u, 7u, 0u, NULL);
+    CHECK(blen > 0u);
+    CHECK(mm_custody_receive(store, ORIG_A, batch, blen, reply, sizeof reply, &rlen) == MM_JOURNAL_OK);
+    CHECK(mm_receipt_decode(reply, rlen, &rcpt) == MM_OK && rcpt.through == 7u);
+    CHECK(mm_custody_pending_records(store) == 2u);
+
+    mm_custody_close(store);
+    CHECK(cleanup_dir(cust_dir) == 0);
+    return 0;
+}
+
+static int test_custody_path_crc_collision_rejected(void)
+{
+    char cust_dir[128] = "/tmp/mm-28-crccol-XXXXXX";
+    CHECK(mkdtemp(cust_dir) != NULL);
+
+    /* Two distinct valid keys sharing identical IEEE CRC32 (0x70d6b298). */
+    const char *k1 = "c\x1f" "m\x1f" "aaaa";
+    const char *k2 = "c\x1f" "m\x1f" "b81_tRCY";
+    CHECK(strcmp(k1, k2) != 0);
+    CHECK(mm_crc32(0u, k1, strlen(k1)) == mm_crc32(0u, k2, strlen(k2)));
+
+    const uint64_t ORIG  = 0x5001ULL;
+    const uint64_t RELAY = 0x206ef1e29770ULL;
+    const uint64_t DEST  = 5460545ULL;
+
+    const mm_stream st1 = {ORIG, 1u, k1, strlen(k1)};
+    const mm_stream st2 = {ORIG, 1u, k2, strlen(k2)};
+
+    char path1[256];
+    format_slot_mmv(path1, cust_dir, &st1);
+
+    mm_custody_store *store = NULL;
+    mm_custody_options copt = {
+        .relay_id = RELAY, .destination = DEST, .max_streams = 2,
+        .volume = {.segments = 8, .segment_bytes = 4096, .retention = MM_KEEP_OLD},
+    };
+    CHECK(mm_custody_open(&store, cust_dir, &copt) == MM_JOURNAL_OK);
+
+    uint8_t batch[512], reply[MM_RECEIPT_MAX];
+    size_t blen = 0, rlen = 0;
+
+    /* Ingest active records [1..3] for st1. */
+    blen = build_test_batch(batch, sizeof batch, &st1, DEST, 1u, 3u, 0u, NULL);
+    CHECK(blen > 0u);
+    CHECK(mm_custody_receive(store, ORIG, batch, blen, reply, sizeof reply, &rlen) == MM_JOURNAL_OK);
+    CHECK(mm_custody_stream_count(store) == 1u && mm_custody_pending_records(store) == 3u);
+    CHECK(access(path1, F_OK) == 0);
+
+    /* Incoming st2 shares (origin, generation, key_crc) -> MUST return CONFLICT
+     * without unlinking st1's active .mmv file. */
+    blen = build_test_batch(batch, sizeof batch, &st2, DEST, 1u, 2u, 0u, NULL);
+    CHECK(blen > 0u);
+    CHECK(mm_custody_receive(store, ORIG, batch, blen, reply, sizeof reply, &rlen) == MM_JOURNAL_CONFLICT);
+    CHECK(rlen == 0u && mm_custody_stream_count(store) == 1u && mm_custody_pending_records(store) == 3u);
+    CHECK(access(path1, F_OK) == 0);
+
+    /* Reopen and drain st1 to prove its .mmv was not unlinked or overwritten. */
+    mm_custody_close(store);
+    store = NULL;
+    CHECK(mm_custody_open(&store, cust_dir, &copt) == MM_JOURNAL_OK);
+    CHECK(mm_custody_stream_count(store) == 1u && mm_custody_pending_records(store) == 3u);
+
+    multi_dest_ctx md = {.dest_id = DEST, .deny_origin = 0u, .batches = 0u};
+    uint8_t lte_buf[2048];
+    mm_custody_drain_result dres = {0};
+    CHECK(mm_custody_drain(store, multi_dest_exchange, &md, lte_buf, sizeof lte_buf, 10, &dres) == MM_JOURNAL_OK);
+    CHECK(dres.streams_drained == 1u && dres.records_confirmed == 3u);
+    CHECK(mm_custody_pending_records(store) == 0u);
+
+    mm_custody_close(store);
+    CHECK(cleanup_dir(cust_dir) == 0);
+    return 0;
+}
+
 int main(void)
 {
     if (test_durable_custody_reboot_and_drain() != 0) return 1;
@@ -989,5 +1282,8 @@ int main(void)
     if (test_custody_receive_prevalidation() != 0) return 1;
     if (test_custody_lru_eviction_and_full_protection() != 0) return 1;
     if (test_custody_prune_drained_and_allocator() != 0) return 1;
+    if (test_custody_uncertain_slot_not_evicted_or_pruned() != 0) return 1;
+    if (test_custody_prevalidate_oversized_and_bad_loss() != 0) return 1;
+    if (test_custody_path_crc_collision_rejected() != 0) return 1;
     return 0;
 }
