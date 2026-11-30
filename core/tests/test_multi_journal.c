@@ -288,9 +288,465 @@ static int test_skip_holdback_and_free_space_retire(void)
     return 0;
 }
 
+static int test_o1_stats_fields_and_open_failure_cleanup(void)
+{
+    char sd_dir[128], fl_dir[128];
+    make_dir(sd_dir, "stats-sd");
+    make_dir(fl_dir, "stats-fl");
+
+    const char *key = "walter\x1fradar\x1fld2450";
+    mm_journal_config cfg = {
+        .stream = {301, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    mm_multi_options opt = {
+        .media = {
+            {.dir = sd_dir, .segment_bytes = 512, .expected = true,
+             .card_id = mm_card_id(0x03, 0x11111111u, 0x1A2)},
+            {.dir = fl_dir, .segment_bytes = 512, .expected = true},
+        },
+        .medium_count = 2,
+        .failover_threshold = 3,
+    };
+
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &opt) == MM_JOURNAL_OK);
+
+    mm_multi_stats st;
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.high == 0u && st.primary_failures == 0u);
+    CHECK(st.segment_count == 0u && st.oldest_seq == 0u && st.segment_bytes == 0u);
+
+    /* 47 B header + 2 * (32 B + 200 B) = 511 B <= 512 B -> 2 records per segment. */
+    uint8_t big[200];
+    memset(big, 0x5A, sizeof big);
+    uint64_t seq = 0;
+    for (int i = 1; i <= 6; i++) {
+        CHECK(mm_journal_append(j, MM_KIND_DATA, (uint64_t)i * 100u, 1, big, sizeof big, &seq) == MM_JOURNAL_OK);
+        CHECK(seq == (uint64_t)i);
+    }
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.high == 6u && st.next_seq == 7u && st.primary_failures == 0u);
+    CHECK(st.segment_count == 3u && st.oldest_seq == 1u && st.segment_bytes == 0u);
+
+    /* Fail 2 consecutive rollovers (below failover_threshold = 3): stray empty
+     * segment files must be unlinked and primary_failures must track strikes. */
+    barrier_ctl bc = {.fail_remaining = 2};
+    mm_journal_set_barrier(j, fail_barrier, &bc);
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 700u, 1, big, sizeof big, &seq) == MM_JOURNAL_IO);
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.primary_failures == 1u && st.write_errors == 1u && st.active_medium == 0u);
+    CHECK(st.high == 6u && st.segment_count == 3u && st.oldest_seq == 1u && st.segment_bytes == 0u);
+
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 700u, 1, big, sizeof big, &seq) == MM_JOURNAL_IO);
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.primary_failures == 2u && st.write_errors == 2u && st.active_medium == 0u);
+    CHECK(st.high == 6u && st.segment_count == 3u && st.oldest_seq == 1u && st.segment_bytes == 0u);
+
+    /* 3rd attempt succeeds: resets primary_failures and creates segment 7. */
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 700u, 1, big, sizeof big, &seq) == MM_JOURNAL_OK);
+    CHECK(seq == 7u);
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.primary_failures == 0u && st.high == 7u);
+    CHECK(st.segment_count == 4u && st.oldest_seq == 1u && st.segment_bytes == 0u);
+
+    /* Close and reopen: boot scan_medium_index must match in-memory counters exactly. */
+    mm_journal_close(j);
+    CHECK(mm_journal_open_multi(&j, &cfg, &opt) == MM_JOURNAL_OK);
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.high == 7u && st.primary_failures == 0u);
+    CHECK(st.segment_count == 4u && st.oldest_seq == 1u && st.segment_bytes == 0u);
+
+    /* Eject primary -> active moves to fallback (0 segments), write seq 8 on fallback,
+     * then remount primary -> primary index is rescanned accurately. */
+    uint64_t unacked = 0;
+    CHECK(mm_journal_eject_primary(j, true, &unacked) == MM_EJECT_EJECTED);
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.active_medium == 1u && st.segment_count == 0u && st.oldest_seq == 0u && st.segment_bytes == 0u);
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 800u, 2, big, sizeof big, &seq) == MM_JOURNAL_OK && seq == 8u);
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.high == 8u && st.segment_count == 1u && st.oldest_seq == 8u && st.segment_bytes == 0u);
+
+    CHECK(mm_journal_mount_primary(j, sd_dir, opt.media[0].card_id, NULL, NULL) == MM_MOUNT_JOURNAL);
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.active_medium == 0u && st.high == 8u);
+    CHECK(st.segment_count == 4u && st.oldest_seq == 1u && st.segment_bytes == 0u);
+
+    mm_journal_close(j);
+    return 0;
+}
+
+static int test_multi_usage_report(void)
+{
+    char sd_dir[128], fl_dir[128], single_dir[128];
+    make_dir(sd_dir, "usage-sd");
+    make_dir(fl_dir, "usage-fl");
+    make_dir(single_dir, "usage-single");
+
+    const char *key = "walter\x1fradar\x1fld2450";
+    mm_journal_config cfg = {
+        .stream = {302, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+
+    /* Non-multi journal must return false. */
+    mm_journal *single = NULL;
+    CHECK(mm_journal_open(&single, single_dir, &cfg, true) == MM_JOURNAL_OK);
+    mm_multi_usage u;
+    CHECK(!mm_journal_multi_usage(NULL, 0, &u));
+    CHECK(!mm_journal_multi_usage(single, 0, &u));
+    mm_journal_close(single);
+
+    /* Multi journal with 2 media: primary initially unmounted. */
+    mm_multi_options opt = {
+        .media = {
+            {.dir = NULL, .segment_bytes = 512, .expected = true},
+            {.dir = fl_dir, .segment_bytes = 512, .expected = true},
+        },
+        .medium_count = 2,
+    };
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &opt) == MM_JOURNAL_OK);
+    CHECK(!mm_journal_multi_usage(j, 0, NULL));
+    CHECK(!mm_journal_multi_usage(j, 0, &u)); /* primary unmounted */
+    CHECK(!mm_journal_multi_usage(j, 2, &u)); /* out of range */
+    CHECK(mm_journal_multi_usage(j, 1, &u));
+    CHECK(u.segment_count == 0u && u.segment_bytes == 0u && u.oldest_seq == 0u && u.newest_seq == 0u);
+
+    /* Mount primary and write 5 x 200 B payload records:
+     * 47 B header + 2 * 232 B = 511 B (segs 1 and 3), 47 + 232 = 279 B (seg 5). Total = 1301 B. */
+    CHECK(mm_journal_mount_primary(j, sd_dir, mm_card_id(1, 2, 3), NULL, NULL) == MM_MOUNT_JOURNAL);
+    uint8_t big[200];
+    memset(big, 0x3C, sizeof big);
+    uint64_t seq = 0;
+    for (int i = 1; i <= 5; i++) {
+        CHECK(mm_journal_append(j, MM_KIND_DATA, (uint64_t)i * 100u, 1, big, sizeof big, &seq) == MM_JOURNAL_OK);
+        CHECK(seq == (uint64_t)i);
+    }
+    CHECK(mm_journal_multi_usage(j, 0, &u));
+    CHECK(u.segment_count == 3u && u.segment_bytes == 1301u && u.oldest_seq == 1u && u.newest_seq == 5u);
+
+    mm_multi_stats st;
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.segment_count == 3u && st.oldest_seq == 1u && st.segment_bytes == 0u);
+
+    /* Eject primary -> medium 0 usage returns false; write seq 6 on fallback -> 279 B. */
+    uint64_t unacked = 0;
+    CHECK(mm_journal_eject_primary(j, true, &unacked) == MM_EJECT_EJECTED);
+    CHECK(!mm_journal_multi_usage(j, 0, &u));
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 600u, 1, big, sizeof big, &seq) == MM_JOURNAL_OK && seq == 6u);
+    CHECK(mm_journal_multi_usage(j, 1, &u));
+    CHECK(u.segment_count == 1u && u.segment_bytes == 279u && u.oldest_seq == 6u && u.newest_seq == 6u);
+
+    mm_journal_close(j);
+    return 0;
+}
+
+typedef struct {
+    int low_remaining;
+} countdown_space;
+
+static bool countdown_free_space(void *ctx, uint64_t *total, uint64_t *free_bytes)
+{
+    countdown_space *s = ctx;
+    *total = 1000u;
+    if (s->low_remaining > 0) {
+        s->low_remaining--;
+        *free_bytes = 100u; /* 10% < 25% */
+    } else {
+        *free_bytes = 800u; /* 80% >= 25% */
+    }
+    return true;
+}
+
+static int test_retire_cross_medium_eviction_accuracy(void)
+{
+    char sd_dir[128], fl_dir[128];
+    make_dir(sd_dir, "xret-sd");
+    make_dir(fl_dir, "xret-fl");
+
+    const char *key = "walter\x1fradar\x1fld2450";
+    mm_journal_config cfg = {
+        .stream = {303, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    uint64_t cid = mm_card_id(0x03, 0x22222222u, 0x1A2);
+    fake_space sd_space = {.total = 1000u, .free_bytes = 800u};
+
+    /* 47 B header + 50 * (32 B + 39 B) = 3597 B <= 3600 B; 51st record rolls over. */
+    mm_multi_options opt = {
+        .media = {
+            {.dir = sd_dir, .segment_bytes = 3600, .min_free_percent = 25,
+             .expected = true, .card_id = cid, .free_space = fake_free_space, .ctx = &sd_space},
+            {.dir = fl_dir, .segment_bytes = 4096, .expected = true},
+        },
+        .medium_count = 2,
+        .failover_threshold = 3,
+        .emit_gap_loss = true,
+    };
+
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &opt) == MM_JOURNAL_OK);
+
+    /* 1) Write seqs 1..50 to primary SD (1 segment: first=1). */
+    uint8_t p[39];
+    uint64_t seq = 0;
+    for (uint64_t s = 1; s <= 50; s++) {
+        memset(p, (uint8_t)s, sizeof p);
+        CHECK(mm_journal_append(j, MM_KIND_DATA, s * 100u, 1, p, sizeof p, &seq) == MM_JOURNAL_OK);
+        CHECK(seq == s);
+    }
+
+    /* 2) Fail over to fallback flash and write seqs 51..100 (1 segment: first=51). */
+    barrier_ctl bc = {.fail_remaining = 3};
+    mm_journal_set_barrier(j, fail_barrier, &bc);
+    memset(p, 51, sizeof p);
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 5100u, 1, p, sizeof p, &seq) == MM_JOURNAL_IO);
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 5100u, 1, p, sizeof p, &seq) == MM_JOURNAL_IO);
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 5100u, 1, p, sizeof p, &seq) == MM_JOURNAL_IO);
+    mm_multi_stats st;
+    CHECK(mm_journal_multi_stats(j, &st) && st.active_medium == 1u);
+
+    for (uint64_t s = 51; s <= 100; s++) {
+        memset(p, (uint8_t)s, sizeof p);
+        CHECK(mm_journal_append(j, MM_KIND_DATA, s * 100u, 1, p, sizeof p, &seq) == MM_JOURNAL_OK);
+        CHECK(seq == s);
+    }
+
+    /* 3) Trust and remount primary SD, then write seqs 101..150 (2nd segment on SD: first=101). */
+    CHECK(mm_journal_trust_primary(j));
+    CHECK(mm_journal_mount_primary(j, sd_dir, cid, fake_free_space, &sd_space) == MM_MOUNT_JOURNAL);
+    for (uint64_t s = 101; s <= 150; s++) {
+        memset(p, (uint8_t)s, sizeof p);
+        CHECK(mm_journal_append(j, MM_KIND_DATA, s * 100u, 1, p, sizeof p, &seq) == MM_JOURNAL_OK);
+        CHECK(seq == s);
+    }
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.active_medium == 0u && st.segment_count == 2u && st.oldest_seq == 1u);
+
+    /* 4) Drop SD free space below 25% and append seq 151 -> retires SD segment 1..50 only. */
+    sd_space.free_bytes = 100u;
+    memset(p, 151, sizeof p);
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 15100u, 1, p, sizeof p, &seq) == MM_JOURNAL_OK);
+    CHECK(seq == 151u);
+
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.retired_segments == 1u);
+    CHECK(st.segment_count == 2u && st.oldest_seq == 101u && st.high == 152u);
+
+    /* Verify MM_LOSS_EVICTED covers 1..50 (NOT 1..100). */
+    uint64_t dstart = 0;
+    CHECK(mm_journal_delivery_start(j, 1u, &dstart) == MM_JOURNAL_OK && dstart == 152u);
+    uint8_t buf[128];
+    size_t len = 0;
+    CHECK(mm_journal_read(j, dstart, buf, sizeof buf, &len) == MM_JOURNAL_OK);
+    mm_record rec;
+    size_t used = 0;
+    mm_loss loss;
+    CHECK(mm_record_decode(buf, len, &rec, &used) == MM_OK && rec.kind == MM_KIND_LOSS);
+    CHECK(mm_loss_decode(rec.payload, rec.len, rec.seq, &loss) == MM_OK);
+    CHECK(loss.kind == MM_LOSS_EVICTED && loss.first == 1u && loss.last == 50u);
+
+    /* Seqs 1..50 are gone; seqs 51..100 remain readable from flash; 101..151 from SD. */
+    for (uint64_t s = 1; s <= 50; s++) {
+        CHECK(mm_journal_read(j, s, buf, sizeof buf, &len) == MM_JOURNAL_NOT_FOUND);
+    }
+    for (uint64_t s = 51; s <= 151; s++) {
+        CHECK(mm_journal_read(j, s, buf, sizeof buf, &len) == MM_JOURNAL_OK);
+        CHECK(mm_record_decode(buf, len, &rec, &used) == MM_OK);
+        CHECK(rec.kind == MM_KIND_DATA && rec.seq == s && rec.len == sizeof p);
+        CHECK(((const uint8_t *)rec.payload)[0] == (uint8_t)s);
+    }
+
+    mm_journal_close(j);
+    return 0;
+}
+
+static int test_retire_cache_refill_over_16(void)
+{
+    char sd_dir[128];
+    make_dir(sd_dir, "ret16");
+
+    const char *key = "walter\x1fradar\x1fld2450";
+    mm_journal_config cfg = {
+        .stream = {304, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    countdown_space cs = {.low_remaining = 0};
+    mm_multi_options opt = {
+        .media = {
+            {.dir = sd_dir, .segment_bytes = 512, .min_free_percent = 25,
+             .free_space = countdown_free_space, .ctx = &cs},
+        },
+        .medium_count = 1,
+        .emit_gap_loss = true,
+    };
+
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &opt) == MM_JOURNAL_OK);
+
+    /* 2 records per 512 B segment -> 50 records = 25 segments (first_seq 1, 3, ..., 49). */
+    uint8_t big[200];
+    uint64_t seq = 0;
+    for (uint64_t s = 1; s <= 50; s++) {
+        memset(big, (uint8_t)s, sizeof big);
+        CHECK(mm_journal_append(j, MM_KIND_DATA, s * 100u, 1, big, sizeof big, &seq) == MM_JOURNAL_OK);
+        CHECK(seq == s);
+    }
+    mm_multi_stats st;
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.segment_count == 25u && st.oldest_seq == 1u && st.retired_segments == 0u);
+
+    /* Force 20 consecutive retirements in one rollover (exceeds 16-entry cache). */
+    cs.low_remaining = 20;
+    memset(big, 51, sizeof big);
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 5100u, 1, big, sizeof big, &seq) == MM_JOURNAL_OK);
+    CHECK(seq == 51u);
+
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.retired_segments == 20u);
+    CHECK(st.segment_count == 6u && st.oldest_seq == 41u && st.high == 52u);
+
+    mm_multi_usage u;
+    CHECK(mm_journal_multi_usage(j, 0, &u));
+    CHECK(u.segment_count == 6u && u.oldest_seq == 41u && u.newest_seq == 51u);
+
+    uint64_t dstart = 0;
+    CHECK(mm_journal_delivery_start(j, 1u, &dstart) == MM_JOURNAL_OK && dstart == 52u);
+    uint8_t buf[300];
+    size_t len = 0;
+    CHECK(mm_journal_read(j, dstart, buf, sizeof buf, &len) == MM_JOURNAL_OK);
+    mm_record rec;
+    size_t used = 0;
+    mm_loss loss;
+    CHECK(mm_record_decode(buf, len, &rec, &used) == MM_OK && rec.kind == MM_KIND_LOSS);
+    CHECK(mm_loss_decode(rec.payload, rec.len, rec.seq, &loss) == MM_OK);
+    CHECK(loss.kind == MM_LOSS_EVICTED && loss.first == 1u && loss.last == 40u);
+
+    for (uint64_t s = 1; s <= 40; s++) {
+        CHECK(mm_journal_read(j, s, buf, sizeof buf, &len) == MM_JOURNAL_NOT_FOUND);
+    }
+    for (uint64_t s = 41; s <= 51; s++) {
+        CHECK(mm_journal_read(j, s, buf, sizeof buf, &len) == MM_JOURNAL_OK);
+        CHECK(mm_record_decode(buf, len, &rec, &used) == MM_OK);
+        CHECK(rec.kind == MM_KIND_DATA && rec.seq == s && ((const uint8_t *)rec.payload)[0] == (uint8_t)s);
+    }
+
+    mm_journal_close(j);
+    return 0;
+}
+
+static int test_reclaim_updates_stats_and_cache(void)
+{
+    char sd_dir[128];
+    make_dir(sd_dir, "reclaim");
+
+    const char *key = "walter\x1fradar\x1fld2450";
+    mm_journal_config cfg = {
+        .stream = {305, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    mm_multi_options opt = {
+        .media = {
+            {.dir = sd_dir, .segment_bytes = 512, .reclaim_confirmed = true},
+        },
+        .medium_count = 1,
+    };
+
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &opt) == MM_JOURNAL_OK);
+
+    /* 2 records per 512 B segment -> 44 records = 22 segments (first_seq 1, 3, ..., 43). */
+    uint8_t big[200];
+    uint64_t seq = 0;
+    for (uint64_t s = 1; s <= 44; s++) {
+        memset(big, (uint8_t)s, sizeof big);
+        CHECK(mm_journal_append(j, MM_KIND_DATA, s * 100u, 1, big, sizeof big, &seq) == MM_JOURNAL_OK);
+        CHECK(seq == s);
+    }
+    mm_multi_stats st;
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.segment_count == 22u && st.oldest_seq == 1u && st.high == 44u);
+
+    /* Confirm through 35 (first record of segment 18: 35..36).
+     * Segments 1..17 (seqs 1..34) must be reclaimed; segment 18..22 (5 segs) survive. */
+    mm_receipt rcpt = {cfg.stream, cfg.role, cfg.issuer, cfg.destination, 35u};
+    CHECK(mm_journal_confirm(j, &rcpt) == MM_JOURNAL_OK);
+    CHECK(mm_journal_reclaim(j) == MM_JOURNAL_OK);
+
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.segment_count == 5u && st.oldest_seq == 35u && st.confirmed == 35u);
+    mm_multi_usage u;
+    CHECK(mm_journal_multi_usage(j, 0, &u));
+    CHECK(u.segment_count == 5u && u.oldest_seq == 35u && u.newest_seq == 43u);
+
+    uint8_t buf[300];
+    size_t len = 0;
+    for (uint64_t s = 1; s <= 34; s++) {
+        CHECK(mm_journal_read(j, s, buf, sizeof buf, &len) == MM_JOURNAL_NOT_FOUND);
+    }
+    for (uint64_t s = 35; s <= 44; s++) {
+        CHECK(mm_journal_read(j, s, buf, sizeof buf, &len) == MM_JOURNAL_OK);
+        mm_record rec;
+        size_t used = 0;
+        CHECK(mm_record_decode(buf, len, &rec, &used) == MM_OK);
+        CHECK(rec.seq == s && ((const uint8_t *)rec.payload)[0] == (uint8_t)s);
+    }
+
+    /* Confirm through 36 (now boundary segment 18 is fully confirmed -> 4 segs remain). */
+    rcpt.through = 36u;
+    CHECK(mm_journal_confirm(j, &rcpt) == MM_JOURNAL_OK);
+    CHECK(mm_journal_reclaim(j) == MM_JOURNAL_OK);
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.segment_count == 4u && st.oldest_seq == 37u);
+    CHECK(mm_journal_read(j, 35u, buf, sizeof buf, &len) == MM_JOURNAL_NOT_FOUND);
+    CHECK(mm_journal_read(j, 36u, buf, sizeof buf, &len) == MM_JOURNAL_NOT_FOUND);
+    CHECK(mm_journal_read(j, 37u, buf, sizeof buf, &len) == MM_JOURNAL_OK);
+
+    /* Confirm through 44 (active open segment 43..44 must be kept). */
+    rcpt.through = 44u;
+    CHECK(mm_journal_confirm(j, &rcpt) == MM_JOURNAL_OK);
+    CHECK(mm_journal_reclaim(j) == MM_JOURNAL_OK);
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.segment_count == 1u && st.oldest_seq == 43u);
+    CHECK(mm_journal_multi_usage(j, 0, &u));
+    CHECK(u.segment_count == 1u && u.oldest_seq == 43u && u.newest_seq == 43u);
+    CHECK(mm_journal_read(j, 43u, buf, sizeof buf, &len) == MM_JOURNAL_OK);
+    CHECK(mm_journal_read(j, 44u, buf, sizeof buf, &len) == MM_JOURNAL_OK);
+
+    /* Append seq 45 (rolls over to new segment 45) -> cache stays coherent (count=2, oldest=43). */
+    memset(big, 45, sizeof big);
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 4500u, 1, big, sizeof big, &seq) == MM_JOURNAL_OK && seq == 45u);
+    CHECK(mm_journal_multi_stats(j, &st));
+    CHECK(st.segment_count == 2u && st.oldest_seq == 43u);
+
+    mm_journal_close(j);
+    return 0;
+}
+
 int main(void)
 {
     if (test_failover_cid_holdoff_and_multimedium_read()) return 1;
     if (test_skip_holdback_and_free_space_retire()) return 1;
+    if (test_o1_stats_fields_and_open_failure_cleanup()) return 1;
+    if (test_multi_usage_report()) return 1;
+    if (test_retire_cross_medium_eviction_accuracy()) return 1;
+    if (test_retire_cache_refill_over_16()) return 1;
+    if (test_reclaim_updates_stats_and_cache()) return 1;
     return 0;
 }

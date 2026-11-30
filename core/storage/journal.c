@@ -709,6 +709,12 @@ bool mm_journal_multi_stats(const mm_journal *j, mm_multi_stats *out)
     return true;
 }
 
+bool mm_journal_multi_usage(const mm_journal *j, size_t medium_index, mm_multi_usage *out)
+{
+    if (!j || !j->multi || !out) return false;
+    return mm_multi_usage_get(j->multi, medium_index, out);
+}
+
 /* Internal hook for core/storage/buffered.c to flush pre-encoded runs directly. */
 mm_multi *mm_journal_multi_handle(mm_journal *j) { return j ? j->multi : NULL; }
 

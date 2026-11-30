@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #define MULTI_PATH_MAX 320u
+#define MM_MULTI_OLDEST_CACHE 16u
 #define META_FILE "mm_multi.meta"
 #define META_TMP  "mm_multi.meta.tmp"
 #define META_SIZE 44u
@@ -36,6 +37,11 @@ typedef struct {
     mm_free_space_fn free_space;
     void *ctx;
     read_cursor cursor;
+    uint64_t segment_count;
+    uint64_t newest_seq;
+    uint64_t oldest_seqs[MM_MULTI_OLDEST_CACHE];
+    size_t oldest_count;
+    bool oldest_complete;
 } medium_state;
 
 struct mm_multi {
@@ -313,23 +319,66 @@ static bool scan_segment_file(const char *path, const char *expect_key, size_t e
     return true;
 }
 
-static bool find_extreme_segment(const char *dir, bool newest, uint64_t *first_seq)
+static void sorted_insert_oldest(uint64_t seqs[MM_MULTI_OLDEST_CACHE], size_t *count, uint64_t seq)
 {
-    if (!dir) return false;
-    DIR *d = opendir(dir);
+    size_t n = *count;
+    size_t pos = 0;
+    while (pos < n && seqs[pos] < seq) pos++;
+    if (pos < n && seqs[pos] == seq) return;
+    if (n < MM_MULTI_OLDEST_CACHE) {
+        if (pos < n) memmove(seqs + pos + 1u, seqs + pos, (n - pos) * sizeof(seqs[0]));
+        seqs[pos] = seq;
+        *count = n + 1u;
+    } else if (pos < MM_MULTI_OLDEST_CACHE) {
+        if (pos + 1u < MM_MULTI_OLDEST_CACHE) {
+            memmove(seqs + pos + 1u, seqs + pos,
+                    (MM_MULTI_OLDEST_CACHE - 1u - pos) * sizeof(seqs[0]));
+        }
+        seqs[pos] = seq;
+    }
+}
+
+static bool scan_medium_index(medium_state *med)
+{
+    med->segment_count = 0;
+    med->newest_seq = 0;
+    med->oldest_count = 0;
+    med->oldest_complete = false;
+    if (!med->mounted || !med->dir) return false;
+    DIR *d = opendir(med->dir);
     if (!d) return false;
-    bool found = false;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
         uint64_t seq = 0;
-        if (parse_seg_name(e->d_name, &seq) &&
-            (!found || (newest ? seq > *first_seq : seq < *first_seq))) {
-            *first_seq = seq;
-            found = true;
+        if (!parse_seg_name(e->d_name, &seq)) continue;
+        med->segment_count++;
+        if (seq > med->newest_seq) med->newest_seq = seq;
+        sorted_insert_oldest(med->oldest_seqs, &med->oldest_count, seq);
+    }
+    closedir(d);
+    med->oldest_complete = (med->segment_count <= MM_MULTI_OLDEST_CACHE);
+    return true;
+}
+
+/* Locate newest segment <= from and oldest segment > from in a directory. */
+static bool find_around(const char *dir, uint64_t from, uint64_t *before, uint64_t *after)
+{
+    *before = 0;
+    *after = 0;
+    DIR *d = opendir(dir);
+    if (!d) return false;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        uint64_t seq = 0;
+        if (!parse_seg_name(e->d_name, &seq)) continue;
+        if (seq <= from) {
+            if (seq > *before) *before = seq;
+        } else if (*after == 0 || seq < *after) {
+            *after = seq;
         }
     }
     closedir(d);
-    return found;
+    return true;
 }
 
 static uint64_t free_percent(const medium_state *med)
@@ -343,19 +392,47 @@ static uint64_t free_percent(const medium_state *med)
 static void retire_oldest(mm_multi *m)
 {
     medium_state *med = &m->media[m->active];
-    if (!med->mounted || !med->min_free_percent || !med->free_space) return;
-    uint64_t oldest = 0, newest = 0;
-    while (free_percent(med) < med->min_free_percent &&
-           find_extreme_segment(med->dir, false, &oldest) &&
-           find_extreme_segment(med->dir, true, &newest) &&
-           oldest != newest) {
+    if (!med->mounted || !med->dir || !med->min_free_percent || !med->free_space) return;
+    while (free_percent(med) < med->min_free_percent && med->segment_count > 1u) {
+        if (med->oldest_count < 2u) {
+            scan_medium_index(med);
+            if (med->oldest_count < 2u || med->segment_count <= 1u) break;
+        }
+        uint64_t oldest = med->oldest_seqs[0];
+        uint64_t next_first = med->oldest_seqs[1];
+        for (size_t j = 0; j < m->medium_count; j++) {
+            if (j == m->active) continue;
+            const medium_state *other = &m->media[j];
+            if (!other->mounted || !other->dir || other->segment_count == 0u ||
+                other->newest_seq <= oldest)
+                continue;
+            uint64_t cand = 0;
+            if (other->oldest_count > 0u && other->oldest_seqs[0] > oldest) {
+                cand = other->oldest_seqs[0];
+            } else if (other->oldest_count > 0u &&
+                       oldest < other->oldest_seqs[other->oldest_count - 1u]) {
+                for (size_t k = 0; k < other->oldest_count; k++) {
+                    if (other->oldest_seqs[k] > oldest) {
+                        cand = other->oldest_seqs[k];
+                        break;
+                    }
+                }
+            } else {
+                uint64_t before = 0, after = 0;
+                if (find_around(other->dir, oldest, &before, &after)) cand = after;
+            }
+            if (cand != 0u && cand < next_first) next_first = cand;
+        }
+        uint64_t retired_last = next_first - 1u;
         char path[MULTI_PATH_MAX];
         if (!format_seg_path(path, med->dir, oldest)) break;
-        stream_scan sc;
-        uint64_t retired_last = oldest;
-        if (scan_segment_file(path, m->key, m->config.stream.key_len, &sc) && sc.records > 0)
-            retired_last = sc.last_seq;
         if (remove(path) != 0) break;
+        med->oldest_count--;
+        if (med->oldest_count > 0u) {
+            memmove(med->oldest_seqs, med->oldest_seqs + 1u,
+                    med->oldest_count * sizeof(med->oldest_seqs[0]));
+        }
+        med->segment_count--;
         m->retired_segments++;
         forget_cursors(m);
         if (retired_last > m->confirmed && retired_last > m->pending_evict_last)
@@ -380,7 +457,24 @@ static bool open_new_segment(mm_multi *m, uint64_t first_seq, uint32_t boot)
     if (!f) return false;
     if (fwrite(header, 1u, hlen, f) != hlen || fflush(f) != 0 || sync_fd(m, fileno(f)) < 0) {
         fclose(f);
+        remove(path);
         return false;
+    }
+    if (med->segment_count == 0u || first_seq != med->newest_seq) {
+        med->segment_count++;
+        if (first_seq > med->newest_seq) med->newest_seq = first_seq;
+        if (med->oldest_complete) {
+            if (med->oldest_count < MM_MULTI_OLDEST_CACHE) {
+                sorted_insert_oldest(med->oldest_seqs, &med->oldest_count, first_seq);
+            } else {
+                med->oldest_complete = false;
+                if (first_seq < med->oldest_seqs[MM_MULTI_OLDEST_CACHE - 1u])
+                    sorted_insert_oldest(med->oldest_seqs, &med->oldest_count, first_seq);
+            }
+        } else if (med->oldest_count > 0u &&
+                   first_seq < med->oldest_seqs[med->oldest_count - 1u]) {
+            sorted_insert_oldest(med->oldest_seqs, &med->oldest_count, first_seq);
+        }
     }
     m->seg_file = f;
     m->seg_first = first_seq;
@@ -528,27 +622,6 @@ mm_journal_status mm_multi_append_group(mm_multi *m, const mm_sample *rows, size
         maybe_flush_pending_eviction(m);
     }
     return st;
-}
-
-/* Locate newest segment <= from and oldest segment > from in a directory. */
-static bool find_around(const char *dir, uint64_t from, uint64_t *before, uint64_t *after)
-{
-    *before = 0;
-    *after = 0;
-    DIR *d = opendir(dir);
-    if (!d) return false;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-        uint64_t seq = 0;
-        if (!parse_seg_name(e->d_name, &seq)) continue;
-        if (seq <= from) {
-            if (seq > *before) *before = seq;
-        } else if (*after == 0 || seq < *after) {
-            *after = seq;
-        }
-    }
-    closedir(d);
-    return true;
 }
 
 /* Seek inside one open segment file to the first record with seq >= target.
@@ -784,29 +857,91 @@ mm_journal_status mm_multi_confirm_custody(mm_multi *m, uint64_t authenticated_c
     return MM_JOURNAL_OK;
 }
 
+static void index_record_surviving(uint64_t *count, uint64_t *newest,
+                                   uint64_t oldest_seqs[MM_MULTI_OLDEST_CACHE],
+                                   size_t *oldest_count, uint64_t seq)
+{
+    (*count)++;
+    if (seq > *newest) *newest = seq;
+    sorted_insert_oldest(oldest_seqs, oldest_count, seq);
+}
+
 mm_journal_status mm_multi_reclaim(mm_multi *m)
 {
     if (!m) return MM_JOURNAL_INVALID;
+    if (m->confirmed == 0u) return MM_JOURNAL_OK;
     for (size_t i = 0; i < m->medium_count; i++) {
         medium_state *med = &m->media[i];
         if (!med->mounted || !med->dir || !med->reclaim_confirmed) continue;
+        if (med->segment_count == 0u ||
+            (med->oldest_count > 0u && med->oldest_seqs[0] > m->confirmed))
+            continue;
         DIR *d = opendir(med->dir);
         if (!d) continue;
+
+        uint64_t new_count = 0;
+        uint64_t new_newest = 0;
+        uint64_t new_oldest[MM_MULTI_OLDEST_CACHE];
+        size_t new_oldest_count = 0;
+        uint64_t boundary = 0;
+        bool removed_any = false;
+
         struct dirent *e;
         while ((e = readdir(d)) != NULL) {
             uint64_t first = 0;
-            if (!parse_seg_name(e->d_name, &first) || first > m->confirmed) continue;
-            if (i == m->active && m->seg_file && first == m->seg_first) continue;
+            if (!parse_seg_name(e->d_name, &first)) continue;
+            if (first > m->confirmed) {
+                index_record_surviving(&new_count, &new_newest, new_oldest, &new_oldest_count, first);
+                continue;
+            }
+            if (boundary == 0u) {
+                boundary = first;
+                continue;
+            }
+            uint64_t older;
+            if (first < boundary) {
+                older = first;
+            } else {
+                older = boundary;
+                boundary = first;
+            }
+            bool is_active_open = (i == m->active && m->seg_file && older == m->seg_first);
             char path[MULTI_PATH_MAX];
-            if (!format_seg_path(path, med->dir, first)) continue;
-            stream_scan sc;
-            if (scan_segment_file(path, m->key, m->config.stream.key_len, &sc) &&
-                sc.records > 0 && sc.last_seq <= m->confirmed) {
-                remove(path);
-                forget_cursors(m);
+            if (!is_active_open && format_seg_path(path, med->dir, older) && remove(path) == 0) {
+                removed_any = true;
+            } else {
+                index_record_surviving(&new_count, &new_newest, new_oldest, &new_oldest_count, older);
             }
         }
         closedir(d);
+
+        if (boundary != 0u) {
+            bool is_active_open = (i == m->active && m->seg_file && boundary == m->seg_first);
+            bool deleted = false;
+            if (!is_active_open) {
+                char path[MULTI_PATH_MAX];
+                stream_scan sc;
+                if (format_seg_path(path, med->dir, boundary) &&
+                    scan_segment_file(path, m->key, m->config.stream.key_len, &sc) &&
+                    sc.records > 0u && sc.last_seq <= m->confirmed &&
+                    remove(path) == 0) {
+                    removed_any = true;
+                    deleted = true;
+                }
+            }
+            if (!deleted) {
+                index_record_surviving(&new_count, &new_newest, new_oldest, &new_oldest_count, boundary);
+            }
+        }
+
+        med->segment_count = new_count;
+        med->newest_seq = new_newest;
+        med->oldest_count = new_oldest_count;
+        if (new_oldest_count > 0u) {
+            memcpy(med->oldest_seqs, new_oldest, new_oldest_count * sizeof(med->oldest_seqs[0]));
+        }
+        med->oldest_complete = (new_count <= MM_MULTI_OLDEST_CACHE);
+        if (removed_any) forget_cursors(m);
     }
     return MM_JOURNAL_OK;
 }
@@ -840,6 +975,10 @@ mm_eject_result mm_multi_eject_primary(mm_multi *m, bool force, uint64_t *unacke
     m->media[0].card_id = 0;
     mm_free(m->alloc, m->media[0].dir);
     m->media[0].dir = NULL;
+    m->media[0].segment_count = 0;
+    m->media[0].newest_seq = 0;
+    m->media[0].oldest_count = 0;
+    m->media[0].oldest_complete = false;
     m->primary_ejected = true;
     m->primary_held_off = false;
     return MM_EJECT_EJECTED;
@@ -858,6 +997,7 @@ mm_mount_result mm_multi_mount_primary(mm_multi *m, const char *dir, uint64_t ca
     m->media[0].card_id = card_id;
     m->media[0].free_space = free_space;
     m->media[0].ctx = free_ctx;
+    scan_medium_index(&m->media[0]);
     m->primary_ejected = false;
     forget_cursors(m);
 
@@ -891,6 +1031,7 @@ bool mm_multi_trust_primary(mm_multi *m)
 
 void mm_multi_stats_get(const mm_multi *m, mm_multi_stats *out)
 {
+    const medium_state *med = &m->media[m->active];
     *out = (mm_multi_stats){
         .active_medium = m->active,
         .primary_mounted = m->medium_count > 0u && m->media[0].mounted,
@@ -901,27 +1042,40 @@ void mm_multi_stats_get(const mm_multi *m, mm_multi_stats *out)
         .next_seq = m->next_seq,
         .confirmed = m->confirmed,
         .primary_through = m->primary_through,
+        .oldest_seq = (med->mounted && med->oldest_count > 0u) ? med->oldest_seqs[0] : 0u,
+        .segment_count = med->mounted ? med->segment_count : 0u,
+        .segment_bytes = 0u,
         .retired_segments = m->retired_segments,
         .write_errors = m->write_errors,
         .skipped_seqs = m->skipped_seqs,
         .recovered_tail = m->recovered_tail,
+        .high = m->high,
+        .primary_failures = m->primary_failures,
     };
-    const medium_state *med = &m->media[m->active];
-    if (!med->mounted || !med->dir) return;
+}
+
+bool mm_multi_usage_get(const mm_multi *m, size_t medium_index, mm_multi_usage *out)
+{
+    if (!m || !out || medium_index >= m->medium_count) return false;
+    const medium_state *med = &m->media[medium_index];
+    if (!med->mounted || !med->dir) return false;
     DIR *d = opendir(med->dir);
-    if (!d) return;
+    if (!d) return false;
+    *out = (mm_multi_usage){0};
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
         uint64_t first = 0;
         if (!parse_seg_name(e->d_name, &first)) continue;
         out->segment_count++;
         if (out->oldest_seq == 0u || first < out->oldest_seq) out->oldest_seq = first;
+        if (first > out->newest_seq) out->newest_seq = first;
         char path[MULTI_PATH_MAX];
         struct stat st;
         if (format_seg_path(path, med->dir, first) && stat(path, &st) == 0 && st.st_size > 0)
             out->segment_bytes += (uint64_t)st.st_size;
     }
     closedir(d);
+    return true;
 }
 
 void mm_multi_set_barrier(mm_multi *m, mm_journal_barrier barrier, void *context)
@@ -936,6 +1090,8 @@ uint64_t mm_multi_confirmed(const mm_multi *m) { return m->confirmed; }
 uint64_t mm_multi_missed(const mm_multi *m) { (void)m; return 0u; }
 uint64_t mm_multi_next_seq(const mm_multi *m) { return m->next_seq; }
 uint32_t mm_multi_boot(const mm_multi *m) { return m->boot; }
+size_t mm_multi_active_medium(const mm_multi *m) { return m->active; }
+bool mm_multi_emit_gap_loss(const mm_multi *m) { return m->emit_gap_loss; }
 
 mm_journal_status mm_multi_open(mm_multi **out, const mm_journal_config *config,
                                 const mm_multi_options *options)
@@ -1022,8 +1178,9 @@ mm_journal_status mm_multi_open(mm_multi **out, const mm_journal_config *config,
     uint32_t max_boot = (uint32_t)meta_get(m, "boot", 0u);
     for (size_t i = 0; i < m->medium_count; i++) {
         if (!m->media[i].mounted) continue;
-        uint64_t newest = 0;
-        if (!find_extreme_segment(m->media[i].dir, true, &newest)) continue;
+        scan_medium_index(&m->media[i]);
+        uint64_t newest = m->media[i].newest_seq;
+        if (!newest) continue;
         char path[MULTI_PATH_MAX];
         if (!format_seg_path(path, m->media[i].dir, newest)) continue;
         stream_scan sc;

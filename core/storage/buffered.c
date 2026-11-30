@@ -255,16 +255,13 @@ mm_journal_status mm_buffered_flush(mm_buffered_journal *bj)
             if (st != MM_JOURNAL_OK) return st;
             ring_read_at(bj->buf, bj->cap, tail, bj->scratch, run_bytes);
 
-            mm_multi_stats before_st;
-            mm_multi_stats_get(m, &before_st);
+            size_t active_before = mm_multi_active_medium(m);
             st = mm_multi_append_encoded(m, bj->scratch, run_bytes, first_seq, last_seq, first_boot);
             if (st != MM_JOURNAL_OK) {
                 atomic_fetch_add_explicit(&bj->flush_errors, 1u, memory_order_relaxed);
                 /* If the 3rd failure triggered failover to fallback, retry the exact
                  * same unconsumed ring bytes immediately onto fallback! */
-                mm_multi_stats after_st;
-                mm_multi_stats_get(m, &after_st);
-                if (after_st.active_medium != before_st.active_medium) {
+                if (mm_multi_active_medium(m) != active_before) {
                     st = mm_multi_append_encoded(m, bj->scratch, run_bytes, first_seq, last_seq, first_boot);
                 }
                 if (st != MM_JOURNAL_OK) return st;

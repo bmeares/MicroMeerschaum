@@ -31,8 +31,11 @@ mm_mount_result mm_multi_mount_primary(mm_multi *m, const char *dir, uint64_t ca
                                        mm_free_space_fn free_space, void *free_ctx);
 bool mm_multi_trust_primary(mm_multi *m);
 void mm_multi_stats_get(const mm_multi *m, mm_multi_stats *out);
+bool mm_multi_usage_get(const mm_multi *m, size_t medium_index, mm_multi_usage *out);
 void mm_multi_set_barrier(mm_multi *m, mm_journal_barrier barrier, void *context);
 uint64_t mm_multi_next_seq(const mm_multi *m);
 uint32_t mm_multi_boot(const mm_multi *m);
+size_t mm_multi_active_medium(const mm_multi *m);
+bool mm_multi_emit_gap_loss(const mm_multi *m);
 
 #endif
