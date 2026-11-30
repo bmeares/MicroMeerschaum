@@ -48,13 +48,13 @@ print(temperature.progress())  # high includes the two new records
 
 For a source-driven Pipe, install a module implementing `fetch(pipe, **kw)` and call `Pipe("plugin:chip_sensor", "temperature").sync()` after provisioning. For indexed reads and corrections, choose the optional `sql:local` instance at registration. [MicroPython walkthrough](docs/micropython.md) · [On-device SQLite](docs/device-sqlite.md) · [HTTPS sender](docs/https-sender.md)
 
-Native projects can pin v0.3.3 in their component's `idf_component.yml` and include `micromeerschaum/pipe.h` or `micromeerschaum/pipe.hpp`. See [ADR 0014](docs/adr/0014-multi-medium-buffered-journal-and-streaming-device-runtime.md) and [memory and stack budgets](docs/memory-budgets.md) for the v0.3.0 multi-medium buffered journal, streaming JSON writer, caller-controlled PSRAM placement and pull-drain BLE relay custody.
+Native projects can pin v0.3.4 in their component's `idf_component.yml` and include `micromeerschaum/pipe.h` or `micromeerschaum/pipe.hpp`. See [ADR 0014](docs/adr/0014-multi-medium-buffered-journal-and-streaming-device-runtime.md) and [memory and stack budgets](docs/memory-budgets.md) for the v0.3.0 multi-medium buffered journal, streaming JSON writer, caller-controlled PSRAM placement and pull-drain BLE relay custody.
 
 ```yaml
 dependencies:
   micromeerschaum:
     git: https://github.com/bmeares/MicroMeerschaum.git
-    version: v0.3.3
+    version: v0.3.4
 ```
 
 ## Run an action
