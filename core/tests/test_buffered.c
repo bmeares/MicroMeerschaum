@@ -163,7 +163,511 @@ static int test_buffered_visibility_failover_and_lte_limit(void)
     return 0;
 }
 
+static int test_missed_loss_inherit_suppresses_when_emit_gap_loss_false(void)
+{
+    char sd_dir[128] = "/tmp/mm-buf-ml0-XXXXXX";
+    CHECK(mkdtemp(sd_dir) != NULL);
+
+    const char *key = "sensor\x1fradar\x1floc";
+    mm_journal_config cfg = {
+        .stream = {401, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    mm_multi_options mopt = {
+        .media = {
+            {.dir = sd_dir, .segment_bytes = 65536, .card_id = mm_card_id(1, 10, 1), .expected = true},
+        },
+        .medium_count = 1,
+        .emit_gap_loss = false,
+    };
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &mopt) == MM_JOURNAL_OK);
+
+    uint8_t ring[512];
+    mm_buffered_options bopt = {
+        .ring_buf = ring,
+        .ring_capacity = sizeof ring,
+        .high_water_percent = 50,
+    };
+    mm_buffered_journal *bj = NULL;
+    CHECK(mm_buffered_open(&bj, j, &bopt) == MM_JOURNAL_OK);
+
+    uint8_t payload[39];
+    bool need_flush = false;
+    uint64_t accepted = 0;
+    uint64_t dropped = 0;
+    for (int i = 0; i < 20; i++) {
+        memset(payload, (uint8_t)(i + 1), sizeof payload);
+        mm_journal_status st = mm_buffered_append(bj, MM_KIND_DATA, 1000u + (uint64_t)i, 1,
+                                                  payload, sizeof payload, &need_flush);
+        if (st == MM_JOURNAL_FULL) {
+            CHECK(need_flush);
+            dropped++;
+        } else {
+            CHECK(st == MM_JOURNAL_OK);
+            accepted++;
+        }
+    }
+    CHECK(accepted > 0u && dropped > 0u);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+
+    /* Next data record after flush must get the next consecutive sequence number
+     * with zero MM_KIND_LOSS records emitted. */
+    memset(payload, 0xA5, sizeof payload);
+    CHECK(mm_buffered_append(bj, MM_KIND_DATA, 9999u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+
+    mm_buffered_stats bst;
+    mm_buffered_stats_get(bj, &bst);
+    CHECK(bst.ring_drops == dropped);
+    CHECK(mm_journal_high(j) == accepted + 1u);
+
+    for (uint64_t seq = 1u; seq <= mm_journal_high(j); seq++) {
+        uint8_t wire[128];
+        size_t used = 0;
+        CHECK(mm_journal_read(j, seq, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+        mm_record rec;
+        size_t consumed = 0;
+        CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK);
+        CHECK(rec.kind == MM_KIND_DATA);
+        CHECK(rec.seq == seq);
+    }
+
+    mm_buffered_close(bj);
+    mm_journal_close(j);
+    return 0;
+}
+
+static int test_missed_loss_inherit_emits_when_emit_gap_loss_true(void)
+{
+    char sd_dir[128] = "/tmp/mm-buf-ml1-XXXXXX";
+    CHECK(mkdtemp(sd_dir) != NULL);
+
+    const char *key = "sensor\x1fradar\x1floc";
+    mm_journal_config cfg = {
+        .stream = {402, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    mm_multi_options mopt = {
+        .media = {
+            {.dir = sd_dir, .segment_bytes = 65536, .card_id = mm_card_id(1, 11, 1), .expected = true},
+        },
+        .medium_count = 1,
+        .emit_gap_loss = true,
+    };
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &mopt) == MM_JOURNAL_OK);
+
+    uint8_t ring[512];
+    mm_buffered_options bopt = {
+        .ring_buf = ring,
+        .ring_capacity = sizeof ring,
+        .high_water_percent = 50,
+        .missed_loss = MM_BUFFERED_LOSS_INHERIT,
+    };
+    mm_buffered_journal *bj = NULL;
+    CHECK(mm_buffered_open(&bj, j, &bopt) == MM_JOURNAL_OK);
+
+    uint8_t payload[39];
+    bool need_flush = false;
+    uint64_t accepted = 0;
+    uint64_t dropped = 0;
+    for (int i = 0; i < 20; i++) {
+        memset(payload, (uint8_t)(i + 1), sizeof payload);
+        mm_journal_status st = mm_buffered_append(bj, MM_KIND_DATA, 1000u + (uint64_t)i, 1,
+                                                  payload, sizeof payload, &need_flush);
+        if (st == MM_JOURNAL_FULL) {
+            CHECK(need_flush);
+            dropped++;
+        } else {
+            CHECK(st == MM_JOURNAL_OK);
+            accepted++;
+        }
+    }
+    CHECK(accepted > 0u && dropped > 0u);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+
+    memset(payload, 0x5A, sizeof payload);
+    CHECK(mm_buffered_append(bj, MM_KIND_DATA, 9999u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+
+    mm_buffered_stats bst;
+    mm_buffered_stats_get(bj, &bst);
+    CHECK(bst.ring_drops == dropped);
+    CHECK(mm_journal_high(j) == accepted + 2u);
+
+    /* Verify decoded MM_LOSS_MISSED wire record on disk at accepted + 1. */
+    uint8_t wire[128];
+    size_t used = 0;
+    CHECK(mm_journal_read(j, accepted + 1u, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+    mm_record rec;
+    size_t consumed = 0;
+    CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK);
+    CHECK(rec.kind == MM_KIND_LOSS);
+    CHECK(rec.seq == accepted + 1u);
+    mm_loss loss;
+    CHECK(mm_loss_decode(rec.payload, rec.len, rec.seq, &loss) == MM_OK);
+    CHECK(loss.kind == MM_LOSS_MISSED);
+    CHECK(loss.first == dropped);
+    CHECK(loss.last == 0u);
+
+    /* Verify following data record at accepted + 2. */
+    CHECK(mm_journal_read(j, accepted + 2u, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+    CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK);
+    CHECK(rec.kind == MM_KIND_DATA);
+    CHECK(rec.seq == accepted + 2u);
+    CHECK(rec.len == sizeof payload && memcmp(rec.payload, payload, sizeof payload) == 0);
+
+    mm_buffered_close(bj);
+    mm_journal_close(j);
+    return 0;
+}
+
+static int test_missed_loss_explicit_suppress_overrides_emit_gap_loss_true(void)
+{
+    char sd_dir[128] = "/tmp/mm-buf-ml2-XXXXXX";
+    CHECK(mkdtemp(sd_dir) != NULL);
+
+    const char *key = "sensor\x1fradar\x1floc";
+    mm_journal_config cfg = {
+        .stream = {403, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    mm_multi_options mopt = {
+        .media = {
+            {.dir = sd_dir, .segment_bytes = 65536, .card_id = mm_card_id(1, 12, 1), .expected = true},
+        },
+        .medium_count = 1,
+        .emit_gap_loss = true,
+    };
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &mopt) == MM_JOURNAL_OK);
+
+    uint8_t ring[512];
+    mm_buffered_options bopt = {
+        .ring_buf = ring,
+        .ring_capacity = sizeof ring,
+        .high_water_percent = 50,
+        .missed_loss = MM_BUFFERED_LOSS_SUPPRESS,
+    };
+    mm_buffered_journal *bj = NULL;
+    CHECK(mm_buffered_open(&bj, j, &bopt) == MM_JOURNAL_OK);
+
+    uint8_t payload[39];
+    bool need_flush = false;
+    uint64_t accepted = 0;
+    uint64_t dropped = 0;
+    for (int i = 0; i < 20; i++) {
+        memset(payload, (uint8_t)(i + 1), sizeof payload);
+        mm_journal_status st = mm_buffered_append(bj, MM_KIND_DATA, 1000u + (uint64_t)i, 1,
+                                                  payload, sizeof payload, &need_flush);
+        if (st == MM_JOURNAL_FULL) {
+            CHECK(need_flush);
+            dropped++;
+        } else {
+            CHECK(st == MM_JOURNAL_OK);
+            accepted++;
+        }
+    }
+    CHECK(accepted > 0u && dropped > 0u);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+
+    memset(payload, 0xCC, sizeof payload);
+    CHECK(mm_buffered_append(bj, MM_KIND_DATA, 9999u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+
+    mm_buffered_stats bst;
+    mm_buffered_stats_get(bj, &bst);
+    CHECK(bst.ring_drops == dropped);
+    CHECK(mm_journal_high(j) == accepted + 1u);
+
+    for (uint64_t seq = 1u; seq <= mm_journal_high(j); seq++) {
+        uint8_t wire[128];
+        size_t used = 0;
+        CHECK(mm_journal_read(j, seq, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+        mm_record rec;
+        size_t consumed = 0;
+        CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK);
+        CHECK(rec.kind == MM_KIND_DATA);
+        CHECK(rec.seq == seq);
+    }
+
+    mm_buffered_close(bj);
+    mm_journal_close(j);
+    return 0;
+}
+
+static int test_missed_loss_explicit_emit_overrides_emit_gap_loss_false(void)
+{
+    char sd_dir[128] = "/tmp/mm-buf-ml3-XXXXXX";
+    CHECK(mkdtemp(sd_dir) != NULL);
+
+    const char *key = "sensor\x1fradar\x1floc";
+    mm_journal_config cfg = {
+        .stream = {404, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    mm_multi_options mopt = {
+        .media = {
+            {.dir = sd_dir, .segment_bytes = 65536, .card_id = mm_card_id(1, 13, 1), .expected = true},
+        },
+        .medium_count = 1,
+        .emit_gap_loss = false,
+    };
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &mopt) == MM_JOURNAL_OK);
+
+    uint8_t ring[512];
+    mm_buffered_options bopt = {
+        .ring_buf = ring,
+        .ring_capacity = sizeof ring,
+        .high_water_percent = 50,
+        .missed_loss = MM_BUFFERED_LOSS_EMIT,
+    };
+    mm_buffered_journal *bj = NULL;
+    CHECK(mm_buffered_open(&bj, j, &bopt) == MM_JOURNAL_OK);
+
+    uint8_t payload[39];
+    bool need_flush = false;
+    uint64_t accepted = 0;
+    uint64_t dropped = 0;
+    for (int i = 0; i < 20; i++) {
+        memset(payload, (uint8_t)(i + 1), sizeof payload);
+        mm_journal_status st = mm_buffered_append(bj, MM_KIND_DATA, 1000u + (uint64_t)i, 1,
+                                                  payload, sizeof payload, &need_flush);
+        if (st == MM_JOURNAL_FULL) {
+            CHECK(need_flush);
+            dropped++;
+        } else {
+            CHECK(st == MM_JOURNAL_OK);
+            accepted++;
+        }
+    }
+    CHECK(accepted > 0u && dropped > 0u);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+
+    memset(payload, 0x3C, sizeof payload);
+    CHECK(mm_buffered_append(bj, MM_KIND_DATA, 9999u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+
+    mm_buffered_stats bst;
+    mm_buffered_stats_get(bj, &bst);
+    CHECK(bst.ring_drops == dropped);
+    CHECK(mm_journal_high(j) == accepted + 2u);
+
+    uint8_t wire[128];
+    size_t used = 0;
+    CHECK(mm_journal_read(j, accepted + 1u, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+    mm_record rec;
+    size_t consumed = 0;
+    CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK);
+    CHECK(rec.kind == MM_KIND_LOSS);
+    mm_loss loss;
+    CHECK(mm_loss_decode(rec.payload, rec.len, rec.seq, &loss) == MM_OK);
+    CHECK(loss.kind == MM_LOSS_MISSED && loss.first == dropped && loss.last == 0u);
+
+    CHECK(mm_journal_read(j, accepted + 2u, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+    CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK);
+    CHECK(rec.kind == MM_KIND_DATA && rec.seq == accepted + 2u);
+    CHECK(rec.len == sizeof payload && memcmp(rec.payload, payload, sizeof payload) == 0);
+
+    mm_buffered_close(bj);
+    mm_journal_close(j);
+    return 0;
+}
+
+static int test_missed_loss_invalid_enum_rejected(void)
+{
+    char sd_dir[128] = "/tmp/mm-buf-mli-XXXXXX";
+    CHECK(mkdtemp(sd_dir) != NULL);
+
+    const char *key = "sensor\x1fradar\x1floc";
+    mm_journal_config cfg = {
+        .stream = {405, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    mm_multi_options mopt = {
+        .media = {
+            {.dir = sd_dir, .segment_bytes = 65536, .card_id = mm_card_id(1, 14, 1), .expected = true},
+        },
+        .medium_count = 1,
+        .emit_gap_loss = true,
+    };
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &mopt) == MM_JOURNAL_OK);
+
+    uint8_t ring[512];
+    mm_buffered_options bopt = {
+        .ring_buf = ring,
+        .ring_capacity = sizeof ring,
+        .missed_loss = (mm_buffered_loss_mode)3,
+    };
+    mm_buffered_journal *bj = NULL;
+    CHECK(mm_buffered_open(&bj, j, &bopt) == MM_JOURNAL_INVALID);
+    CHECK(bj == NULL);
+
+    bopt.missed_loss = (mm_buffered_loss_mode)99;
+    CHECK(mm_buffered_open(&bj, j, &bopt) == MM_JOURNAL_INVALID);
+    CHECK(bj == NULL);
+
+    bopt.missed_loss = (mm_buffered_loss_mode)-1;
+    CHECK(mm_buffered_open(&bj, j, &bopt) == MM_JOURNAL_INVALID);
+    CHECK(bj == NULL);
+
+    mm_journal_close(j);
+    return 0;
+}
+
+static int test_missed_loss_over_volume_journal(void)
+{
+    char vol_dir[128] = "/tmp/mm-buf-vol-XXXXXX";
+    CHECK(mkdtemp(vol_dir) != NULL);
+
+    char vol_inherit[160];
+    char vol_suppress[160];
+    CHECK(snprintf(vol_inherit, sizeof vol_inherit, "%s/inherit.mmjv", vol_dir) > 0);
+    CHECK(snprintf(vol_suppress, sizeof vol_suppress, "%s/suppress.mmjv", vol_dir) > 0);
+
+    const char *key = "sensor\x1fvol\x1floc";
+    mm_journal_config cfg = {
+        .stream = {406, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    mm_volume_options vopt = {
+        .segments = 16,
+        .segment_bytes = 4096,
+        .retention = MM_KEEP_OLD,
+    };
+
+    /* 1) MM_BUFFERED_LOSS_INHERIT on non-multi MMJV volume emits MM_LOSS_MISSED. */
+    mm_journal *ji = NULL;
+    CHECK(mm_journal_open_volume(&ji, vol_inherit, &cfg, &vopt, true) == MM_JOURNAL_OK);
+    uint8_t ring[512];
+    mm_buffered_options bopt = {
+        .ring_buf = ring,
+        .ring_capacity = sizeof ring,
+        .high_water_percent = 50,
+        .missed_loss = MM_BUFFERED_LOSS_INHERIT,
+    };
+    mm_buffered_journal *bji = NULL;
+    CHECK(mm_buffered_open(&bji, ji, &bopt) == MM_JOURNAL_OK);
+
+    uint8_t payload[39];
+    bool need_flush = false;
+    uint64_t accepted = 0;
+    uint64_t dropped = 0;
+    for (int i = 0; i < 20; i++) {
+        memset(payload, (uint8_t)(i + 1), sizeof payload);
+        mm_journal_status st = mm_buffered_append(bji, MM_KIND_DATA, 1000u + (uint64_t)i, 1,
+                                                  payload, sizeof payload, &need_flush);
+        if (st == MM_JOURNAL_FULL) {
+            CHECK(need_flush);
+            dropped++;
+        } else {
+            CHECK(st == MM_JOURNAL_OK);
+            accepted++;
+        }
+    }
+    CHECK(accepted > 0u && dropped > 0u);
+    CHECK(mm_buffered_flush(bji) == MM_JOURNAL_OK);
+
+    memset(payload, 0x77, sizeof payload);
+    CHECK(mm_buffered_append(bji, MM_KIND_DATA, 9999u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bji) == MM_JOURNAL_OK);
+
+    mm_buffered_stats bst;
+    mm_buffered_stats_get(bji, &bst);
+    CHECK(bst.ring_drops == dropped);
+    CHECK(mm_journal_high(ji) == accepted + 2u);
+
+    uint8_t wire[128];
+    size_t used = 0;
+    CHECK(mm_journal_read(ji, accepted + 1u, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+    mm_record rec;
+    size_t consumed = 0;
+    CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK);
+    CHECK(rec.kind == MM_KIND_LOSS && rec.seq == accepted + 1u);
+    mm_loss loss;
+    CHECK(mm_loss_decode(rec.payload, rec.len, rec.seq, &loss) == MM_OK);
+    CHECK(loss.kind == MM_LOSS_MISSED && loss.first == dropped && loss.last == 0u);
+
+    CHECK(mm_journal_read(ji, accepted + 2u, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+    CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK);
+    CHECK(rec.kind == MM_KIND_DATA && rec.seq == accepted + 2u);
+    CHECK(rec.len == sizeof payload && memcmp(rec.payload, payload, sizeof payload) == 0);
+
+    mm_buffered_close(bji);
+    mm_journal_close(ji);
+
+    /* 2) MM_BUFFERED_LOSS_SUPPRESS on MMJV volume suppresses MM_LOSS_MISSED. */
+    mm_journal *js = NULL;
+    CHECK(mm_journal_open_volume(&js, vol_suppress, &cfg, &vopt, true) == MM_JOURNAL_OK);
+    bopt.missed_loss = MM_BUFFERED_LOSS_SUPPRESS;
+    mm_buffered_journal *bjs = NULL;
+    CHECK(mm_buffered_open(&bjs, js, &bopt) == MM_JOURNAL_OK);
+
+    accepted = 0;
+    dropped = 0;
+    for (int i = 0; i < 20; i++) {
+        memset(payload, (uint8_t)(i + 1), sizeof payload);
+        mm_journal_status st = mm_buffered_append(bjs, MM_KIND_DATA, 1000u + (uint64_t)i, 1,
+                                                  payload, sizeof payload, &need_flush);
+        if (st == MM_JOURNAL_FULL) {
+            CHECK(need_flush);
+            dropped++;
+        } else {
+            CHECK(st == MM_JOURNAL_OK);
+            accepted++;
+        }
+    }
+    CHECK(accepted > 0u && dropped > 0u);
+    CHECK(mm_buffered_flush(bjs) == MM_JOURNAL_OK);
+
+    memset(payload, 0x88, sizeof payload);
+    CHECK(mm_buffered_append(bjs, MM_KIND_DATA, 9999u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bjs) == MM_JOURNAL_OK);
+
+    mm_buffered_stats_get(bjs, &bst);
+    CHECK(bst.ring_drops == dropped);
+    CHECK(mm_journal_high(js) == accepted + 1u);
+
+    for (uint64_t seq = 1u; seq <= mm_journal_high(js); seq++) {
+        CHECK(mm_journal_read(js, seq, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+        CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK);
+        CHECK(rec.kind == MM_KIND_DATA && rec.seq == seq);
+    }
+
+    mm_buffered_close(bjs);
+    mm_journal_close(js);
+    return 0;
+}
+
 int main(void)
 {
-    return test_buffered_visibility_failover_and_lte_limit();
+    if (test_buffered_visibility_failover_and_lte_limit() != 0) return 1;
+    if (test_missed_loss_inherit_suppresses_when_emit_gap_loss_false() != 0) return 1;
+    if (test_missed_loss_inherit_emits_when_emit_gap_loss_true() != 0) return 1;
+    if (test_missed_loss_explicit_suppress_overrides_emit_gap_loss_true() != 0) return 1;
+    if (test_missed_loss_explicit_emit_overrides_emit_gap_loss_false() != 0) return 1;
+    if (test_missed_loss_invalid_enum_rejected() != 0) return 1;
+    if (test_missed_loss_over_volume_journal() != 0) return 1;
+    return 0;
 }
