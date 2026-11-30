@@ -237,15 +237,34 @@ void mm_custody_close(mm_custody_store *s)
     mm_free(alloc, s);
 }
 
-static custody_slot *find_slot(mm_custody_store *s, const mm_stream *st)
+static size_t find_slot_index(const mm_custody_store *s, uint64_t origin,
+                              uint64_t generation, const char *key, size_t key_len)
 {
     for (size_t i = 0; i < s->count; i++) {
-        custody_slot *sl = &s->slots[i];
-        if (sl->origin == st->origin && sl->generation == st->generation &&
-            sl->key_len == st->key_len && memcmp(sl->key, st->key, st->key_len) == 0)
-            return sl;
+        const custody_slot *sl = &s->slots[i];
+        if (sl->origin == origin && sl->generation == generation &&
+            sl->key_len == key_len && memcmp(sl->key, key, key_len) == 0)
+            return i;
     }
-    return NULL;
+    return SIZE_MAX;
+}
+
+static custody_slot *find_slot(mm_custody_store *s, const mm_stream *st)
+{
+    size_t idx = find_slot_index(s, st->origin, st->generation, st->key, st->key_len);
+    return idx == SIZE_MAX ? NULL : &s->slots[idx];
+}
+
+static mm_journal_status remove_slot_at(mm_custody_store *s, size_t idx)
+{
+    if (!save_index_filtered(s, false, idx)) return MM_JOURNAL_IO;
+    close_and_unlink_slot(s, &s->slots[idx]);
+    if (idx + 1u < s->count) {
+        memmove(&s->slots[idx], &s->slots[idx + 1u],
+                (s->count - idx - 1u) * sizeof(custody_slot));
+    }
+    s->count--;
+    return MM_JOURNAL_OK;
 }
 
 static custody_slot *find_slot_by_journal(mm_custody_store *s, const mm_journal *j)
@@ -344,13 +363,8 @@ mm_journal_status mm_custody_receive(void *store_ctx, uint64_t authenticated_ori
                     victim = i;
             }
             if (victim == SIZE_MAX) return MM_JOURNAL_FULL;
-            if (!save_index_filtered(s, false, victim)) return MM_JOURNAL_IO;
-            close_and_unlink_slot(s, &s->slots[victim]);
-            if (victim + 1u < s->count) {
-                memmove(&s->slots[victim], &s->slots[victim + 1u],
-                        (s->count - victim - 1u) * sizeof(custody_slot));
-            }
-            s->count--;
+            mm_journal_status rm_st = remove_slot_at(s, victim);
+            if (rm_st != MM_JOURNAL_OK) return rm_st;
         }
         slot = &s->slots[s->count];
         *slot = (custody_slot){
@@ -418,7 +432,12 @@ mm_journal_status mm_custody_drain(mm_custody_store *s,
         for (size_t i = 0; i < s->count; i++) {
             custody_slot *sl = &s->slots[i];
             if (sl->drain_epoch == epoch) continue;
-            if (!sl->journal || mm_journal_needs_reopen(sl->journal)) continue;
+            if (!sl->journal) continue;
+            if (mm_journal_needs_reopen(sl->journal)) {
+                sl->drain_epoch = epoch;
+                if (overall == MM_JOURNAL_OK) overall = MM_JOURNAL_UNCERTAIN;
+                continue;
+            }
             if (mm_journal_confirmed(sl->journal) >= mm_journal_high(sl->journal)) continue;
             slot = sl;
             break;
@@ -480,31 +499,15 @@ size_t mm_custody_prune_drained(mm_custody_store *s)
 mm_journal_status mm_custody_drop(mm_custody_store *s, uint64_t origin,
                                   uint64_t generation, const char *key)
 {
-    if (!s || !origin || !key) return MM_JOURNAL_INVALID;
+    if (!s || !origin || !generation || !key) return MM_JOURNAL_INVALID;
     size_t key_len = strlen(key);
     if (key_len == 0u || key_len > MM_KEY_MAX) return MM_JOURNAL_INVALID;
 
-    size_t idx = SIZE_MAX;
-    for (size_t i = 0; i < s->count; i++) {
-        const custody_slot *sl = &s->slots[i];
-        if (sl->origin == origin && sl->generation == generation &&
-            sl->key_len == key_len && memcmp(sl->key, key, key_len) == 0) {
-            idx = i;
-            break;
-        }
-    }
+    size_t idx = find_slot_index(s, origin, generation, key, key_len);
     if (idx == SIZE_MAX) return MM_JOURNAL_NOT_FOUND;
     if (s->draining_journal && s->slots[idx].journal == s->draining_journal)
         return MM_JOURNAL_BUSY;
-    if (!save_index_filtered(s, false, idx)) return MM_JOURNAL_IO;
-
-    close_and_unlink_slot(s, &s->slots[idx]);
-    if (idx + 1u < s->count) {
-        memmove(&s->slots[idx], &s->slots[idx + 1u],
-                (s->count - idx - 1u) * sizeof(custody_slot));
-    }
-    s->count--;
-    return MM_JOURNAL_OK;
+    return remove_slot_at(s, idx);
 }
 
 size_t mm_custody_stream_count(const mm_custody_store *s)

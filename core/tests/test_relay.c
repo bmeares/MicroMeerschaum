@@ -1670,6 +1670,7 @@ static int test_custody_drop_active_uncertain_and_invalid(void)
     too_long[MM_KEY_MAX + 1u] = '\0';
     CHECK(mm_custody_drop(NULL, ORIG_A, 1u, key) == MM_JOURNAL_INVALID);
     CHECK(mm_custody_drop(store, 0u, 1u, key) == MM_JOURNAL_INVALID);
+    CHECK(mm_custody_drop(store, ORIG_A, 0u, key) == MM_JOURNAL_INVALID);
     CHECK(mm_custody_drop(store, ORIG_A, 1u, NULL) == MM_JOURNAL_INVALID);
     CHECK(mm_custody_drop(store, ORIG_A, 1u, "") == MM_JOURNAL_INVALID);
     CHECK(mm_custody_drop(store, ORIG_A, 1u, too_long) == MM_JOURNAL_INVALID);
@@ -1993,6 +1994,84 @@ static int test_custody_drop_during_drain_exchange(void)
     return 0;
 }
 
+static int test_custody_drain_surfaces_uncertain_and_drains_healthy(void)
+{
+    char cust_dir[128] = "/tmp/mm-31-drain-unc-XXXXXX";
+    CHECK(mkdtemp(cust_dir) != NULL);
+
+    const char *key = "walter\x1fradar\x1fld2450";
+    const size_t key_len = strlen(key);
+    const uint64_t ORIG_A = 0x9001ULL;
+    const uint64_t ORIG_B = 0x9002ULL;
+    const uint64_t RELAY  = 0x206ef1e29770ULL;
+    const uint64_t DEST   = 5460545ULL;
+
+    const mm_stream st_a = {ORIG_A, 1u, key, key_len};
+    const mm_stream st_b = {ORIG_B, 1u, key, key_len};
+
+    counting_alloc_ctx actx = {0};
+    mm_allocator alloc = {counting_alloc_fn, counting_realloc_fn, counting_free_fn, &actx};
+
+    mm_custody_store *store = NULL;
+    mm_custody_options copt = {
+        .relay_id = RELAY, .destination = DEST, .max_streams = 2,
+        .volume = {.segments = 8, .segment_bytes = 4096, .retention = MM_KEEP_OLD},
+        .allocator = &alloc,
+    };
+    CHECK(mm_custody_open(&store, cust_dir, &copt) == MM_JOURNAL_OK);
+
+    uint8_t batch[512], reply[MM_RECEIPT_MAX], lte_buf[2048];
+    size_t blen = 0, rlen = 0;
+
+    /* Create slot A and induce MM_JOURNAL_UNCERTAIN (needs_reopen == true). */
+    blen = build_test_batch(batch, sizeof batch, &st_a, DEST, 0u, 0u, 0u, NULL);
+    CHECK(blen > 0u);
+    CHECK(mm_custody_receive(store, ORIG_A, batch, blen, reply, sizeof reply, &rlen) == MM_JOURNAL_OK);
+
+    blen = build_test_batch(batch, sizeof batch, &st_a, DEST, 1u, 3u, 0u, NULL);
+    CHECK(blen > 0u);
+    actx.fail_armed = true;
+    actx.succeed_remaining = 1u;
+    mm_journal_status ust = mm_custody_receive(store, ORIG_A, batch, blen, reply, sizeof reply, &rlen);
+    actx.fail_armed = false;
+    CHECK(ust == MM_JOURNAL_UNCERTAIN);
+
+    /* Create healthy pending slot B (4 pending records). */
+    blen = build_test_batch(batch, sizeof batch, &st_b, DEST, 1u, 4u, 0u, NULL);
+    CHECK(blen > 0u);
+    CHECK(mm_custody_receive(store, ORIG_B, batch, blen, reply, sizeof reply, &rlen) == MM_JOURNAL_OK);
+    CHECK(mm_custody_stream_count(store) == 2u && mm_custody_pending_records(store) == 4u);
+
+    /* Drain MUST still drain healthy slot B AND return MM_JOURNAL_UNCERTAIN. */
+    multi_dest_ctx md = {.dest_id = DEST, .deny_origin = 0u, .batches = 0u};
+    mm_custody_drain_result dres = {0};
+    CHECK(mm_custody_drain(store, multi_dest_exchange, &md, lte_buf, sizeof lte_buf, 10, &dres) == MM_JOURNAL_UNCERTAIN);
+    CHECK(dres.streams_drained == 1u && dres.records_confirmed == 4u);
+    CHECK(mm_custody_pending_records(store) == 0u);
+
+    /* Subsequent drain with no healthy pending slots still surfaces MM_JOURNAL_UNCERTAIN. */
+    dres = (mm_custody_drain_result){0};
+    CHECK(mm_custody_drain(store, multi_dest_exchange, &md, lte_buf, sizeof lte_buf, 10, &dres) == MM_JOURNAL_UNCERTAIN);
+    CHECK(dres.streams_drained == 0u && dres.records_confirmed == 0u);
+
+    /* Reopen clears uncertain state and drains A's committed [1..3] cleanly with MM_JOURNAL_OK. */
+    mm_custody_close(store);
+    store = NULL;
+    CHECK(actx.live == 0u);
+
+    CHECK(mm_custody_open(&store, cust_dir, &copt) == MM_JOURNAL_OK);
+    CHECK(mm_custody_stream_count(store) == 2u && mm_custody_pending_records(store) == 3u);
+    dres = (mm_custody_drain_result){0};
+    CHECK(mm_custody_drain(store, multi_dest_exchange, &md, lte_buf, sizeof lte_buf, 10, &dres) == MM_JOURNAL_OK);
+    CHECK(dres.streams_drained == 1u && dres.records_confirmed == 3u);
+    CHECK(mm_custody_pending_records(store) == 0u);
+
+    mm_custody_close(store);
+    CHECK(actx.live == 0u && actx.allocs == actx.frees);
+    CHECK(cleanup_dir(cust_dir) == 0);
+    return 0;
+}
+
 int main(void)
 {
     if (test_durable_custody_reboot_and_drain() != 0) return 1;
@@ -2010,5 +2089,6 @@ int main(void)
     if (test_custody_drop_active_uncertain_and_invalid() != 0) return 1;
     if (test_custody_drain_shift_safe_and_lru() != 0) return 1;
     if (test_custody_drop_during_drain_exchange() != 0) return 1;
+    if (test_custody_drain_surfaces_uncertain_and_drains_healthy() != 0) return 1;
     return 0;
 }
