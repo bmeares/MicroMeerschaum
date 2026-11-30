@@ -23,6 +23,7 @@ typedef struct {
     size_t key_len;
     uint32_t key_crc;
     uint64_t last_used;
+    uint64_t drain_epoch;
     mm_journal *journal;
 } custody_slot;
 
@@ -33,11 +34,14 @@ struct mm_custody_store {
     custody_slot *slots;
     size_t count;
     uint64_t use_clock;
+    uint64_t drain_epoch;
+    mm_journal *draining_journal;
 };
 
-static bool slot_is_drained(const custody_slot *sl)
+static bool slot_is_drained(const mm_custody_store *s, const custody_slot *sl)
 {
     return sl->journal != NULL &&
+           sl->journal != s->draining_journal &&
            !mm_journal_needs_reopen(sl->journal) &&
            mm_journal_confirmed(sl->journal) >= mm_journal_high(sl->journal);
 }
@@ -81,7 +85,7 @@ static bool save_index_filtered(mm_custody_store *s, bool skip_drained, size_t s
     uint32_t kept = 0u;
     for (size_t i = 0; i < s->count; i++) {
         if (i == skip_idx) continue;
-        if (skip_drained && slot_is_drained(&s->slots[i])) continue;
+        if (skip_drained && slot_is_drained(s, &s->slots[i])) continue;
         kept++;
     }
 
@@ -93,7 +97,7 @@ static bool save_index_filtered(mm_custody_store *s, bool skip_drained, size_t s
     bool ok = fwrite(head, 1u, sizeof head, f) == sizeof head;
     for (size_t i = 0; ok && i < s->count; i++) {
         if (i == skip_idx) continue;
-        if (skip_drained && slot_is_drained(&s->slots[i])) continue;
+        if (skip_drained && slot_is_drained(s, &s->slots[i])) continue;
         uint8_t ent[24];
         mm_put64(ent, s->slots[i].origin);
         mm_put64(ent + 8u, s->slots[i].generation);
@@ -244,6 +248,14 @@ static custody_slot *find_slot(mm_custody_store *s, const mm_stream *st)
     return NULL;
 }
 
+static custody_slot *find_slot_by_journal(mm_custody_store *s, const mm_journal *j)
+{
+    for (size_t i = 0; i < s->count; i++) {
+        if (s->slots[i].journal == j) return &s->slots[i];
+    }
+    return NULL;
+}
+
 static bool has_path_collision(const mm_custody_store *s, uint64_t origin,
                                uint64_t generation, uint32_t key_crc)
 {
@@ -251,6 +263,28 @@ static bool has_path_collision(const mm_custody_store *s, uint64_t origin,
         const custody_slot *sl = &s->slots[i];
         if (sl->origin == origin && sl->generation == generation && sl->key_crc == key_crc)
             return true;
+    }
+    return false;
+}
+
+static bool batch_bridges_gap(const uint8_t *records, size_t len,
+                              uint64_t pfx, uint64_t gap_last)
+{
+    size_t off = 0u;
+    while (off < len) {
+        mm_record rec;
+        size_t used = 0u;
+        if (mm_record_decode(records + off, len - off, &rec, &used) != MM_OK)
+            return false;
+        if (rec.kind == MM_KIND_LOSS) {
+            mm_loss loss;
+            if (mm_loss_decode(rec.payload, rec.len, rec.seq, &loss) == MM_OK &&
+                loss.kind == MM_LOSS_EVICTED &&
+                loss.first <= pfx + 1u && loss.last >= gap_last) {
+                return true;
+            }
+        }
+        off += used;
     }
     return false;
 }
@@ -305,7 +339,7 @@ mm_journal_status mm_custody_receive(void *store_ctx, uint64_t authenticated_ori
         if (s->count >= s->opt.max_streams) {
             size_t victim = SIZE_MAX;
             for (size_t i = 0; i < s->count; i++) {
-                if (!slot_is_drained(&s->slots[i])) continue;
+                if (!slot_is_drained(s, &s->slots[i])) continue;
                 if (victim == SIZE_MAX || s->slots[i].last_used < s->slots[victim].last_used)
                     victim = i;
             }
@@ -340,12 +374,16 @@ mm_journal_status mm_custody_receive(void *store_ctx, uint64_t authenticated_ori
             return MM_JOURNAL_IO;
         }
     }
-    if (b.count > 0u && first > 1u) {
+    if (b.count > 0u && !mm_journal_needs_reopen(slot->journal)) {
         uint64_t hi = mm_journal_high(slot->journal);
         uint64_t cf = mm_journal_confirmed(slot->journal);
-        if (hi == 0u || (cf == hi && first - 1u > hi)) {
+        uint64_t pfx = mm_journal_prefix(slot->journal);
+        if (first > 1u && (hi == 0u || (cf == hi && first - 1u > hi))) {
             mm_journal_status seed_st = mm_journal_seed_custody(slot->journal, first - 1u);
             if (seed_st != MM_JOURNAL_OK) return seed_st;
+        } else if (cf < hi && first > 1u && first - 1u > pfx) {
+            if (!batch_bridges_gap(batch + hlen, batch_len - hlen, pfx, first - 1u))
+                return MM_JOURNAL_FULL;
         }
     }
     mm_journal_status st = mm_peer_receive(slot->journal, authenticated_origin, batch, batch_len,
@@ -362,15 +400,45 @@ mm_journal_status mm_custody_drain(mm_custody_store *s,
 {
     if (result) *result = (mm_custody_drain_result){0};
     if (!s || !exchange || !buf || !capacity) return MM_JOURNAL_INVALID;
+    if (s->draining_journal != NULL) return MM_JOURNAL_BUSY;
+
+    uint64_t epoch = ++s->drain_epoch;
+    if (epoch == 0u) {
+        for (size_t i = 0; i < s->count; i++) s->slots[i].drain_epoch = 0u;
+        epoch = ++s->drain_epoch;
+    }
+
+    const size_t max_visits = (s->opt.max_streams <= SIZE_MAX / 2u)
+                                  ? (s->opt.max_streams * 2u)
+                                  : SIZE_MAX;
     mm_journal_status overall = MM_JOURNAL_OK;
-    for (size_t i = 0; i < s->count; i++) {
-        mm_journal *j = s->slots[i].journal;
+
+    for (size_t visited = 0u; visited < max_visits; ) {
+        custody_slot *slot = NULL;
+        for (size_t i = 0; i < s->count; i++) {
+            custody_slot *sl = &s->slots[i];
+            if (sl->drain_epoch == epoch) continue;
+            if (!sl->journal || mm_journal_needs_reopen(sl->journal)) continue;
+            if (mm_journal_confirmed(sl->journal) >= mm_journal_high(sl->journal)) continue;
+            slot = sl;
+            break;
+        }
+        if (!slot) break;
+
+        slot->drain_epoch = epoch;
+        visited++;
+        mm_journal *j = slot->journal;
         uint64_t before = mm_journal_confirmed(j);
-        if (before >= mm_journal_high(j)) continue;
+        s->draining_journal = j;
+
         mm_send_result sr = {0};
         mm_journal_status st = mm_send_window(j, s->opt.destination, exchange, exchange_ctx,
                                               buf, capacity, max_batches_per_stream, &sr);
-        if (sr.batches > 0u || sr.through > before) s->slots[i].last_used = ++s->use_clock;
+        s->draining_journal = NULL;
+
+        custody_slot *after_slot = find_slot_by_journal(s, j);
+        if (after_slot && (sr.batches > 0u || sr.through > before))
+            after_slot->last_used = ++s->use_clock;
         if (sr.through > before) {
             (void)mm_journal_reclaim(j);
             if (result) {
@@ -389,7 +457,7 @@ size_t mm_custody_prune_drained(mm_custody_store *s)
     if (!s) return 0u;
     size_t drained = 0u;
     for (size_t i = 0; i < s->count; i++) {
-        if (slot_is_drained(&s->slots[i])) drained++;
+        if (slot_is_drained(s, &s->slots[i])) drained++;
     }
     if (!drained) return 0u;
     if (!save_index_filtered(s, true, SIZE_MAX)) return 0u;
@@ -397,7 +465,7 @@ size_t mm_custody_prune_drained(mm_custody_store *s)
     size_t kept = 0u;
     size_t pruned = 0u;
     for (size_t i = 0; i < s->count; i++) {
-        if (slot_is_drained(&s->slots[i])) {
+        if (slot_is_drained(s, &s->slots[i])) {
             close_and_unlink_slot(s, &s->slots[i]);
             pruned++;
         } else {
@@ -407,6 +475,36 @@ size_t mm_custody_prune_drained(mm_custody_store *s)
     }
     s->count = kept;
     return pruned;
+}
+
+mm_journal_status mm_custody_drop(mm_custody_store *s, uint64_t origin,
+                                  uint64_t generation, const char *key)
+{
+    if (!s || !origin || !key) return MM_JOURNAL_INVALID;
+    size_t key_len = strlen(key);
+    if (key_len == 0u || key_len > MM_KEY_MAX) return MM_JOURNAL_INVALID;
+
+    size_t idx = SIZE_MAX;
+    for (size_t i = 0; i < s->count; i++) {
+        const custody_slot *sl = &s->slots[i];
+        if (sl->origin == origin && sl->generation == generation &&
+            sl->key_len == key_len && memcmp(sl->key, key, key_len) == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == SIZE_MAX) return MM_JOURNAL_NOT_FOUND;
+    if (s->draining_journal && s->slots[idx].journal == s->draining_journal)
+        return MM_JOURNAL_BUSY;
+    if (!save_index_filtered(s, false, idx)) return MM_JOURNAL_IO;
+
+    close_and_unlink_slot(s, &s->slots[idx]);
+    if (idx + 1u < s->count) {
+        memmove(&s->slots[idx], &s->slots[idx + 1u],
+                (s->count - idx - 1u) * sizeof(custody_slot));
+    }
+    s->count--;
+    return MM_JOURNAL_OK;
 }
 
 size_t mm_custody_stream_count(const mm_custody_store *s)

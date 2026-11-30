@@ -19,7 +19,13 @@ typedef struct {
 
 /* Drain up to max_batches from the current confirmed position using caller
  * storage. Returns confirmed progress even when a later batch fails. Storage
- * reclamation and the radio wake interval belong to the caller. */
+ * reclamation and the radio wake interval belong to the caller.
+ *
+ * Concurrency contract: callers serializing `origin` with a mutex may release
+ * that mutex across blocking I/O inside `exchange` and re-acquire it before
+ * `exchange` returns. Appending or ingesting newer sequences above the entry
+ * `high` while unlocked is safe (they drain on a subsequent call), provided
+ * `origin` is not closed, reopened, or confirmed/reclaimed concurrently. */
 mm_journal_status mm_send_window(mm_journal *origin, uint64_t authenticated_issuer,
                                  mm_exchange_fn exchange, void *ctx,
                                  uint8_t *buf, size_t capacity, size_t max_batches,
