@@ -103,7 +103,11 @@ typedef struct {
     uint32_t failover_threshold;                /* Consecutive flush failures before failover (0 -> 3). */
     uint32_t skip_waits;                        /* Retries before skipping unreadable medium (0 -> 3). */
     uint64_t initial_floor;                     /* Minimum starting seq (0 -> 1). */
-    bool emit_gap_loss;                         /* Emit MM_LOSS_EVICTED on v1 retire/skip gaps. */
+    bool emit_gap_loss;                         /* Emit synthesized v1 MM_LOSS_EVICTED records on
+                                                 * multi-medium retire/skip gaps; also inherited by
+                                                 * mm_buffered_options.missed_loss
+                                                 * (MM_BUFFERED_LOSS_INHERIT) to gate MM_LOSS_MISSED
+                                                 * on buffered ring overflow. */
 } mm_multi_options;
 
 typedef struct {

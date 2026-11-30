@@ -6,6 +6,7 @@
 #include "micromeerschaum/mm.h"
 #include "micromeerschaum/peer.h"
 #include "micromeerschaum/protocol.h"
+#include "micromeerschaum/sender.h"
 
 #include <dirent.h>
 #include <inttypes.h>
@@ -84,11 +85,14 @@ FILE *__wrap_fopen(const char *path, const char *mode)
 #define SMALL_RECORD_LEN (MM_RECORD_HEADER_SIZE + SMALL_PAYLOAD_LEN)
 #define BATCH_CAP (128u * 1024u)
 #define READER_RANGE_COUNT 1850u /* 1,850 * 71 B = 131,350 B (> 128 KiB) across 2 segments */
+#define SEND_SEG_A_IDX 19u
+#define SEND_SEG_B_IDX 20u
+#define SEND_SEG_C_IDX 21u
 #define BATCH_SEG_A_IDX 500u
 #define BATCH_SEG_B_IDX 501u
 #define READER_SEG_A_IDX 1000u
 #define READER_SEG_B_IDX 1001u
-#define RETIRE_INITIAL_SEGS 20u /* Segments 0..19 hold 10 records each so eviction spans multi-record ranges */
+#define RETIRE_INITIAL_SEGS 19u /* Segments 0..18 hold 10 records each (retired in step 5) */
 #define RETIRE_SEG_RECORDS 10u
 #define ROLLOVER_PAYLOAD_LEN 50000u /* 3 * 50,032 B = 150,096 B (> half of 256 KiB -> rolls every call) */
 
@@ -240,6 +244,50 @@ static void cleanup_dir(const char *dir)
     rmdir(dir);
 }
 
+typedef struct {
+    mm_journal *dest;
+    uint64_t sender;
+    size_t batch_count;
+    size_t batch_bytes[4];
+    uint32_t batch_records[4];
+    uint64_t batch_first[4];
+    uint64_t batch_last[4];
+    vfs_counts batch_vfs[4];
+    vfs_counts prev_snapshot;
+    bool pause_counting;
+} scale_exchange_ctx;
+
+static mm_journal_status scale_exchange(void *ctx, const uint8_t *data, size_t len,
+                                        uint8_t *reply, size_t cap, size_t *reply_len)
+{
+    scale_exchange_ctx *sc = ctx;
+    bool was_counting = g_counting;
+    if (sc->pause_counting) g_counting = false;
+    if (sc->batch_count < 4u) {
+        size_t idx = sc->batch_count;
+        sc->batch_bytes[idx] = len;
+        mm_v1_batch vb;
+        size_t hdr = 0;
+        uint64_t first = 0, last = 0;
+        if (mm_v1_batch_validate(data, len, &vb, &hdr, &first, &last) == MM_OK) {
+            sc->batch_records[idx] = vb.count;
+            sc->batch_first[idx] = first;
+            sc->batch_last[idx] = last;
+        }
+        if (was_counting) {
+            sc->batch_vfs[idx].opendir_calls = g_counts.opendir_calls - sc->prev_snapshot.opendir_calls;
+            sc->batch_vfs[idx].stat_calls = g_counts.stat_calls - sc->prev_snapshot.stat_calls;
+            sc->batch_vfs[idx].fopen_calls = g_counts.fopen_calls - sc->prev_snapshot.fopen_calls;
+            sc->batch_vfs[idx].fopen_read_calls = g_counts.fopen_read_calls - sc->prev_snapshot.fopen_read_calls;
+            sc->prev_snapshot = g_counts;
+        }
+    }
+    sc->batch_count++;
+    mm_journal_status st = mm_peer_receive(sc->dest, sc->sender, data, len, reply, cap, reply_len);
+    if (sc->pause_counting) g_counting = was_counting;
+    return st;
+}
+
 static double elapsed_ms(struct timespec start, struct timespec end)
 {
     return (double)(end.tv_sec - start.tv_sec) * 1000.0 +
@@ -250,7 +298,9 @@ int main(void)
 {
     int rc = 0;
     char dir[128] = "/tmp/mm-multi-scale-XXXXXX";
+    char dest_dir[128] = "";
     mm_journal *j = NULL;
+    mm_journal *dest = NULL;
     mm_buffered_journal *bj = NULL;
     uint8_t *batch_buf = NULL;
     uint8_t *rollover_payload = NULL;
@@ -272,15 +322,19 @@ int main(void)
     };
 
     /* Seed 2,000 valid .mms segments with contiguous sequence numbers:
-     *   - Segments 0..19:   10 x 71 B records each (multi-record segments for retirement)
-     *   - Segment 500:      1,000 x 71 B records (Batch 1 first segment)
-     *   - Segment 501:      2,800 x 71 B records (Batch 1 second segment + full Batch 2)
+     *   - Segments 0..18:   10 x 71 B records each (multi-record segments for retirement)
+     *   - Segment 19:       1,000 x 71 B records (mm_send_window Batch 1 first segment)
+     *   - Segment 20:       1,800 x 71 B records (mm_send_window Batch 1->2 spanning segment)
+     *   - Segment 21:       1,500 x 71 B records (mm_send_window Batch 2 second segment)
+     *   - Segment 500:      1,000 x 71 B records (direct Batch 1 first segment)
+     *   - Segment 501:      2,800 x 71 B records (direct Batch 1 second segment + full Batch 2)
      *   - Segment 1000:     1,000 x 71 B records (128 KiB reader first segment)
      *   - Segment 1001:     1,000 x 71 B records (128 KiB reader second segment)
      *   - Segment 1999:     4 x 65,000 B records (~254 KiB, near 256 KiB rollover limit)
      *   - All other segs:   1 x 71 B record each. */
     uint64_t next_seq = 1u;
     uint64_t expected_total_bytes = 0;
+    uint64_t send_seg_a_first = 0, send_seg_b_first = 0, send_seg_c_first = 0;
     uint64_t batch_seg_a_first = 0, batch_seg_b_first = 0;
     uint64_t reader_seg_a_first = 0, reader_seg_b_first = 0;
     uint64_t newest_seg_first = 0;
@@ -291,6 +345,12 @@ int main(void)
         uint32_t plen = SMALL_PAYLOAD_LEN;
         if (idx < RETIRE_INITIAL_SEGS) {
             count = RETIRE_SEG_RECORDS;
+        } else if (idx == SEND_SEG_A_IDX) {
+            count = 1000u;
+        } else if (idx == SEND_SEG_B_IDX) {
+            count = 1800u;
+        } else if (idx == SEND_SEG_C_IDX) {
+            count = 1500u;
         } else if (idx == BATCH_SEG_A_IDX) {
             count = 1000u;
         } else if (idx == BATCH_SEG_B_IDX) {
@@ -305,6 +365,9 @@ int main(void)
         }
 
         if (idx <= RETIRE_INITIAL_SEGS) seg_firsts_head[idx] = next_seq;
+        if (idx == SEND_SEG_A_IDX) send_seg_a_first = next_seq;
+        if (idx == SEND_SEG_B_IDX) send_seg_b_first = next_seq;
+        if (idx == SEND_SEG_C_IDX) send_seg_c_first = next_seq;
         if (idx == BATCH_SEG_A_IDX) batch_seg_a_first = next_seq;
         if (idx == BATCH_SEG_B_IDX) batch_seg_b_first = next_seq;
         if (idx == READER_SEG_A_IDX) reader_seg_a_first = next_seq;
@@ -616,6 +679,73 @@ int main(void)
         CHECK(verify_small_record(rec_buf, got_len, high_before_flush + (uint64_t)buf_records));
     }
 
+    /* 7) Two-batch (2 x 128 KiB) mm_send_window drain into a receiver journal over the
+     *    2,000+ segment store, with both consecutive batches spanning segment boundaries
+     *    (seg 19 -> seg 20 -> seg 21). */
+    {
+        char dest_tmpl[128] = "/tmp/mm-multi-scale-dest-XXXXXX";
+        CHECK(mkdtemp(dest_tmpl) != NULL);
+        memcpy(dest_dir, dest_tmpl, sizeof dest_dir);
+    }
+    mm_journal_config dcfg = cfg;
+    dcfg.mode = MM_JOURNAL_RECEIVER;
+    CHECK(mm_journal_open(&dest, dest_dir, &dcfg, true) == MM_JOURNAL_OK);
+
+    /* First deliver the eviction record covering retired seqs 1..190 so confirmed == 190
+     * and the receiver's contiguous prefix aligns cleanly at send_seg_a_first - 1. */
+    scale_exchange_ctx warm_ctx = {.dest = dest, .sender = cfg.stream.origin, .pause_counting = false};
+    mm_send_result warm_sr = {0};
+    CHECK(mm_send_window(j, cfg.issuer, scale_exchange, &warm_ctx,
+                         batch_buf, BATCH_CAP, 1u, &warm_sr) == MM_JOURNAL_OK);
+    CHECK(warm_sr.batches == 1u);
+    CHECK(warm_sr.through == send_seg_a_first - 1u);
+    CHECK(mm_journal_confirmed(j) == send_seg_a_first - 1u);
+    CHECK(mm_journal_prefix(dest) == send_seg_a_first - 1u);
+
+    /* Measure the 2-batch (2 x 128 KiB) mm_send_window drain (counting origin VFS only). */
+    scale_exchange_ctx send_ctx = {.dest = dest, .sender = cfg.stream.origin, .pause_counting = true};
+    mm_send_result send_sr = {0};
+    vfs_begin();
+    mm_journal_status sw_st = mm_send_window(j, cfg.issuer, scale_exchange, &send_ctx,
+                                             batch_buf, BATCH_CAP, 2u, &send_sr);
+    vfs_counts c_send_win = vfs_end();
+    CHECK(sw_st == MM_JOURNAL_OK);
+    CHECK(send_sr.batches == 2u && send_ctx.batch_count == 2u);
+    CHECK(send_ctx.batch_records[0] >= 1840u && send_ctx.batch_records[1] >= 1840u);
+    CHECK(send_ctx.batch_first[0] == send_seg_a_first);
+    CHECK(send_ctx.batch_last[0] >= send_seg_b_first); /* Batch 1 crossed seg 19 -> seg 20 */
+    CHECK(send_ctx.batch_first[1] == send_ctx.batch_last[0] + 1u);
+    CHECK(send_ctx.batch_last[1] >= send_seg_c_first); /* Batch 2 crossed seg 20 -> seg 21 */
+    CHECK(send_sr.through == send_ctx.batch_last[1]);
+    CHECK(mm_journal_confirmed(j) == send_sr.through);
+    CHECK(mm_journal_prefix(dest) == send_sr.through);
+    CHECK(send_ctx.batch_vfs[0].opendir_calls <= 2u);
+    CHECK(send_ctx.batch_vfs[0].stat_calls == 0u);
+    CHECK(send_ctx.batch_vfs[0].fopen_calls <= 3u);
+    CHECK(send_ctx.batch_vfs[1].opendir_calls <= 1u);
+    CHECK(send_ctx.batch_vfs[1].stat_calls == 0u);
+    CHECK(send_ctx.batch_vfs[1].fopen_calls <= 3u);
+    CHECK(c_send_win.opendir_calls <= 3u);
+    CHECK(c_send_win.stat_calls == 0u);
+    CHECK(c_send_win.fopen_calls <= 6u);
+    {
+        const uint64_t check_seqs[] = {
+            send_seg_a_first,
+            send_seg_b_first - 1u,
+            send_seg_b_first,
+            send_ctx.batch_last[0],
+            send_ctx.batch_first[1],
+            send_seg_c_first - 1u,
+            send_seg_c_first,
+            send_sr.through,
+        };
+        for (size_t i = 0; i < sizeof check_seqs / sizeof check_seqs[0]; i++) {
+            size_t got_len = 0;
+            CHECK(mm_journal_read(dest, check_seqs[i], rec_buf, sizeof rec_buf, &got_len) == MM_JOURNAL_OK);
+            CHECK(verify_small_record(rec_buf, got_len, check_seqs[i]));
+        }
+    }
+
     clock_gettime(CLOCK_MONOTONIC, &t_end);
     printf("test_multi_scale (N=%u segments, %.1f ms):\n"
            "  stats:        opendir=%" PRIu64 " stat=%" PRIu64 " fopen=%" PRIu64 "\n"
@@ -625,7 +755,8 @@ int main(void)
            "  batch2 128K:  opendir=%" PRIu64 " stat=%" PRIu64 " fopen=%" PRIu64 " records=%" PRIu32 "\n"
            "  retire 1:     opendir=%" PRIu64 " stat=%" PRIu64 " fopen=%" PRIu64 " fopen_r=%" PRIu64 "\n"
            "  retire 18:    opendir=%" PRIu64 " stat=%" PRIu64 " fopen=%" PRIu64 " (max/roll=%" PRIu64 ") fopen_r=%" PRIu64 "\n"
-           "  buf_flush:    opendir=%" PRIu64 " stat=%" PRIu64 " fopen=%" PRIu64 " chunks=%" PRIu64 "\n",
+           "  buf_flush:    opendir=%" PRIu64 " stat=%" PRIu64 " fopen=%" PRIu64 " chunks=%" PRIu64 "\n"
+           "  send_win 2x:  opendir=%" PRIu64 " stat=%" PRIu64 " fopen=%" PRIu64 " records=%" PRIu32 "+%" PRIu32 "\n",
            TOTAL_SEGMENTS, elapsed_ms(t_start, t_end),
            c_stats.opendir_calls, c_stats.stat_calls, c_stats.fopen_calls,
            c_usage.opendir_calls, c_usage.stat_calls, c_usage.fopen_calls, usage.segment_bytes,
@@ -635,15 +766,19 @@ int main(void)
            c_retire1.opendir_calls, c_retire1.stat_calls, c_retire1.fopen_calls, c_retire1.fopen_read_calls,
            c_retire18.opendir_calls, c_retire18.stat_calls, c_retire18.fopen_calls,
            max_fopen_per_roll, c_retire18.fopen_read_calls,
-           c_flush.opendir_calls, c_flush.stat_calls, c_flush.fopen_calls, bst.flushes);
+           c_flush.opendir_calls, c_flush.stat_calls, c_flush.fopen_calls, bst.flushes,
+           c_send_win.opendir_calls, c_send_win.stat_calls, c_send_win.fopen_calls,
+           send_ctx.batch_records[0], send_ctx.batch_records[1]);
 
 cleanup:
     g_counting = false;
     mm_buffered_close(bj);
+    mm_journal_close(dest);
     mm_journal_close(j);
     free(ring_buf);
     free(rollover_payload);
     free(batch_buf);
+    cleanup_dir(dest_dir);
     cleanup_dir(dir);
     return rc;
 }
