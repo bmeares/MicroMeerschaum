@@ -4,7 +4,10 @@
 #include "micromeerschaum/peer.h"
 #include "../src/le.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -19,6 +22,7 @@ typedef struct {
     char key[MM_KEY_MAX];
     size_t key_len;
     uint32_t key_crc;
+    uint64_t last_used;
     mm_journal *journal;
 } custody_slot;
 
@@ -28,7 +32,15 @@ struct mm_custody_store {
     char *root_dir;
     custody_slot *slots;
     size_t count;
+    uint64_t use_clock;
 };
+
+static bool slot_is_drained(const custody_slot *sl)
+{
+    return sl->journal != NULL &&
+           !mm_journal_needs_reopen(sl->journal) &&
+           mm_journal_confirmed(sl->journal) >= mm_journal_high(sl->journal);
+}
 
 static bool slot_path(char out[CUSTODY_PATH_MAX], const char *root,
                       uint64_t origin, uint64_t generation, uint32_t key_crc)
@@ -38,20 +50,50 @@ static bool slot_path(char out[CUSTODY_PATH_MAX], const char *root,
     return n > 0 && (size_t)n < CUSTODY_PATH_MAX;
 }
 
-static bool save_index(mm_custody_store *s)
+static void close_and_unlink_slot(const mm_custody_store *s, custody_slot *sl)
+{
+    char path[CUSTODY_PATH_MAX];
+    bool has_path = slot_path(path, s->root_dir, sl->origin, sl->generation, sl->key_crc);
+    mm_journal_close(sl->journal);
+    sl->journal = NULL;
+    if (has_path) (void)unlink(path);
+}
+
+#ifndef ESP_PLATFORM
+static bool sync_dir(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return false;
+    int rc;
+    do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
+    if (close(fd) < 0 || rc < 0) return false;
+    return true;
+}
+#endif
+
+static bool save_index_filtered(mm_custody_store *s, bool skip_drained, size_t skip_idx)
 {
     char tmp[CUSTODY_PATH_MAX], dst[CUSTODY_PATH_MAX];
     int a = snprintf(tmp, sizeof tmp, "%s/%s", s->root_dir, CUSTODY_INDEX_TMP);
     int b = snprintf(dst, sizeof dst, "%s/%s", s->root_dir, CUSTODY_INDEX_FILE);
     if (a <= 0 || (size_t)a >= sizeof tmp || b <= 0 || (size_t)b >= sizeof dst) return false;
 
+    uint32_t kept = 0u;
+    for (size_t i = 0; i < s->count; i++) {
+        if (i == skip_idx) continue;
+        if (skip_drained && slot_is_drained(&s->slots[i])) continue;
+        kept++;
+    }
+
     FILE *f = fopen(tmp, "wb");
     if (!f) return false;
     uint8_t head[12] = {'M','M','C','I',1,0,0,0};
-    mm_put32(head + 8u, (uint32_t)s->count);
+    mm_put32(head + 8u, kept);
     uint32_t crc = mm_crc32(0u, head, sizeof head);
     bool ok = fwrite(head, 1u, sizeof head, f) == sizeof head;
     for (size_t i = 0; ok && i < s->count; i++) {
+        if (i == skip_idx) continue;
+        if (skip_drained && slot_is_drained(&s->slots[i])) continue;
         uint8_t ent[24];
         mm_put64(ent, s->slots[i].origin);
         mm_put64(ent + 8u, s->slots[i].generation);
@@ -64,11 +106,27 @@ static bool save_index(mm_custody_store *s)
     }
     uint8_t tail[4];
     mm_put32(tail, crc);
-    if (ok) ok = fwrite(tail, 1u, sizeof tail, f) == sizeof tail &&
-                 fflush(f) == 0 && fsync(fileno(f)) == 0;
+    if (ok) ok = fwrite(tail, 1u, sizeof tail, f) == sizeof tail && fflush(f) == 0;
+    if (ok) {
+        int rc;
+        do { rc = fsync(fileno(f)); } while (rc < 0 && errno == EINTR);
+        if (rc < 0) ok = false;
+    }
     if (fclose(f) != 0) ok = false;
     if (ok && rename(tmp, dst) != 0) ok = false;
-    return ok;
+    if (!ok) {
+        (void)unlink(tmp);
+        return false;
+    }
+#ifndef ESP_PLATFORM
+    if (!sync_dir(s->root_dir)) return false;
+#endif
+    return true;
+}
+
+static bool save_index(mm_custody_store *s)
+{
+    return save_index_filtered(s, false, SIZE_MAX);
 }
 
 static mm_journal_status open_slot_journal(mm_custody_store *s, custody_slot *slot, bool create)
@@ -123,6 +181,7 @@ static mm_journal_status load_index(mm_custody_store *s)
         }
         crc = mm_crc32(crc, ent, sizeof ent);
         crc = mm_crc32(crc, slot->key, slot->key_len);
+        slot->last_used = ++s->use_clock;
         s->count++;
     }
     uint8_t tail[4];
@@ -185,6 +244,17 @@ static custody_slot *find_slot(mm_custody_store *s, const mm_stream *st)
     return NULL;
 }
 
+static bool has_path_collision(const mm_custody_store *s, uint64_t origin,
+                               uint64_t generation, uint32_t key_crc)
+{
+    for (size_t i = 0; i < s->count; i++) {
+        const custody_slot *sl = &s->slots[i];
+        if (sl->origin == origin && sl->generation == generation && sl->key_crc == key_crc)
+            return true;
+    }
+    return false;
+}
+
 mm_journal_status mm_custody_receive(void *store_ctx, uint64_t authenticated_origin,
                                      const uint8_t *batch, size_t batch_len,
                                      uint8_t *reply, size_t reply_cap, size_t *reply_len)
@@ -202,30 +272,86 @@ mm_journal_status mm_custody_receive(void *store_ctx, uint64_t authenticated_ori
         return MM_JOURNAL_INVALID;
     if (s->opt.authorize && !s->opt.authorize(s->opt.authorize_ctx, authenticated_origin, &b.stream))
         return MM_JOURNAL_CONFLICT;
+    uint64_t expected_sender = b.hop_count ? b.hops[b.hop_count - 1u].node : b.stream.origin;
+    if (authenticated_origin != expected_sender || b.hop_count >= MM_BATCH_MAX_HOPS)
+        return MM_JOURNAL_INVALID;
+    if (reply_cap < MM_RECEIPT_FIXED_SIZE + b.stream.key_len)
+        return MM_JOURNAL_TOO_SMALL;
+    if (b.count > 0u) {
+        size_t seg_header = 28u + b.stream.key_len;
+        if (s->opt.volume.segment_bytes < seg_header ||
+            batch_len - hlen > (size_t)s->opt.volume.segment_bytes - seg_header)
+            return MM_JOURNAL_TOO_SMALL;
+        size_t off = hlen;
+        while (off < batch_len) {
+            mm_record rec;
+            size_t used = 0;
+            if (mm_record_decode(batch + off, batch_len - off, &rec, &used) != MM_OK)
+                return MM_JOURNAL_INVALID;
+            if (rec.kind == MM_KIND_LOSS) {
+                mm_loss loss;
+                if (mm_loss_decode(rec.payload, rec.len, rec.seq, &loss) != MM_OK)
+                    return MM_JOURNAL_INVALID;
+            }
+            off += used;
+        }
+    }
 
     custody_slot *slot = find_slot(s, &b.stream);
     if (!slot) {
-        if (s->count >= s->opt.max_streams) return MM_JOURNAL_FULL;
+        uint32_t key_crc = mm_crc32(0u, b.stream.key, b.stream.key_len);
+        if (has_path_collision(s, b.stream.origin, b.stream.generation, key_crc))
+            return MM_JOURNAL_CONFLICT;
+        if (s->count >= s->opt.max_streams) {
+            size_t victim = SIZE_MAX;
+            for (size_t i = 0; i < s->count; i++) {
+                if (!slot_is_drained(&s->slots[i])) continue;
+                if (victim == SIZE_MAX || s->slots[i].last_used < s->slots[victim].last_used)
+                    victim = i;
+            }
+            if (victim == SIZE_MAX) return MM_JOURNAL_FULL;
+            if (!save_index_filtered(s, false, victim)) return MM_JOURNAL_IO;
+            close_and_unlink_slot(s, &s->slots[victim]);
+            if (victim + 1u < s->count) {
+                memmove(&s->slots[victim], &s->slots[victim + 1u],
+                        (s->count - victim - 1u) * sizeof(custody_slot));
+            }
+            s->count--;
+        }
         slot = &s->slots[s->count];
         *slot = (custody_slot){
             .origin = b.stream.origin,
             .generation = b.stream.generation,
             .key_len = b.stream.key_len,
-            .key_crc = mm_crc32(0u, b.stream.key, b.stream.key_len),
+            .key_crc = key_crc,
+            .last_used = ++s->use_clock,
         };
         memcpy(slot->key, b.stream.key, b.stream.key_len);
+        char new_path[CUSTODY_PATH_MAX];
+        bool has_npath = slot_path(new_path, s->root_dir, slot->origin,
+                                   slot->generation, slot->key_crc);
+        if (has_npath) (void)unlink(new_path);
         mm_journal_status st = open_slot_journal(s, slot, true);
         if (st != MM_JOURNAL_OK) return st;
         s->count++;
         if (!save_index(s)) {
-            mm_journal_close(slot->journal);
-            slot->journal = NULL;
+            close_and_unlink_slot(s, slot);
             s->count--;
             return MM_JOURNAL_IO;
         }
     }
-    return mm_peer_receive(slot->journal, authenticated_origin, batch, batch_len,
-                           reply, reply_cap, reply_len);
+    if (b.count > 0u && first > 1u) {
+        uint64_t hi = mm_journal_high(slot->journal);
+        uint64_t cf = mm_journal_confirmed(slot->journal);
+        if (hi == 0u || (cf == hi && first - 1u > hi)) {
+            mm_journal_status seed_st = mm_journal_seed_custody(slot->journal, first - 1u);
+            if (seed_st != MM_JOURNAL_OK) return seed_st;
+        }
+    }
+    mm_journal_status st = mm_peer_receive(slot->journal, authenticated_origin, batch, batch_len,
+                                           reply, reply_cap, reply_len);
+    if (st == MM_JOURNAL_OK) slot->last_used = ++s->use_clock;
+    return st;
 }
 
 mm_journal_status mm_custody_drain(mm_custody_store *s,
@@ -244,6 +370,7 @@ mm_journal_status mm_custody_drain(mm_custody_store *s,
         mm_send_result sr = {0};
         mm_journal_status st = mm_send_window(j, s->opt.destination, exchange, exchange_ctx,
                                               buf, capacity, max_batches_per_stream, &sr);
+        if (sr.batches > 0u || sr.through > before) s->slots[i].last_used = ++s->use_clock;
         if (sr.through > before) {
             (void)mm_journal_reclaim(j);
             if (result) {
@@ -255,6 +382,31 @@ mm_journal_status mm_custody_drain(mm_custody_store *s,
         if (st != MM_JOURNAL_OK && overall == MM_JOURNAL_OK) overall = st;
     }
     return overall;
+}
+
+size_t mm_custody_prune_drained(mm_custody_store *s)
+{
+    if (!s) return 0u;
+    size_t drained = 0u;
+    for (size_t i = 0; i < s->count; i++) {
+        if (slot_is_drained(&s->slots[i])) drained++;
+    }
+    if (!drained) return 0u;
+    if (!save_index_filtered(s, true, SIZE_MAX)) return 0u;
+
+    size_t kept = 0u;
+    size_t pruned = 0u;
+    for (size_t i = 0; i < s->count; i++) {
+        if (slot_is_drained(&s->slots[i])) {
+            close_and_unlink_slot(s, &s->slots[i]);
+            pruned++;
+        } else {
+            if (kept != i) s->slots[kept] = s->slots[i];
+            kept++;
+        }
+    }
+    s->count = kept;
+    return pruned;
 }
 
 size_t mm_custody_stream_count(const mm_custody_store *s)

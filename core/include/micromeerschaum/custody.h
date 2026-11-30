@@ -58,6 +58,10 @@ mm_journal_status mm_custody_drain(mm_custody_store *store,
                                    size_t max_batches_per_stream,
                                    mm_custody_drain_result *result);
 
+/* Close and unlink all idle drained custody slots (confirmed >= high),
+ * updating custody.idx atomically. Returns the number of slots pruned. */
+size_t mm_custody_prune_drained(mm_custody_store *store);
+
 size_t mm_custody_stream_count(const mm_custody_store *store);
 uint64_t mm_custody_pending_records(const mm_custody_store *store);
 

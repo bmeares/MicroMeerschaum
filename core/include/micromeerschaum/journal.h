@@ -241,6 +241,11 @@ mm_journal_status mm_journal_confirm(mm_journal *j, const mm_receipt *receipt);
  * destination uploads remain configured for MM_DESTINATION. */
 mm_journal_status mm_journal_confirm_custody(mm_journal *j, uint64_t authenticated_custodian,
                                              const mm_receipt *receipt);
+/* Anchor an idle MM_CUSTODY receiver's confirmed floor to `through` so
+ * mid-stream custody advances mm_journal_prefix() contiguously above
+ * `through` and persists across reopen. Requires mode == MM_JOURNAL_RECEIVER,
+ * role == MM_CUSTODY, and confirmed == high (no unconfirmed held records). */
+mm_journal_status mm_journal_seed_custody(mm_journal *j, uint64_t through);
 /* Remove fully confirmed origin or custody segments. Destinations retain original records. */
 mm_journal_status mm_journal_reclaim(mm_journal *j);
 

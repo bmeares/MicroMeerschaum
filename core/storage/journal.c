@@ -1095,6 +1095,27 @@ mm_journal_status mm_journal_confirm_custody(mm_journal *j, uint64_t authenticat
     return st;
 }
 
+mm_journal_status mm_journal_seed_custody(mm_journal *j, uint64_t through)
+{
+    if (!j || j->config.mode != MM_JOURNAL_RECEIVER || j->config.role != MM_CUSTODY || j->multi)
+        return MM_JOURNAL_INVALID;
+    if (j->uncertain) return MM_JOURNAL_UNCERTAIN;
+    if (j->confirmed < j->high) return MM_JOURNAL_CONFLICT;
+    if (through <= j->confirmed) return MM_JOURNAL_OK;
+    if (j->ranges == j->range_capacity) {
+        void *p = grow(j->alloc, j->coverage, &j->range_capacity, sizeof(*j->coverage));
+        if (!p) return MM_JOURNAL_NOMEM;
+        j->coverage = p;
+    }
+    mm_journal_status st = store_state(j, through);
+    if (st == MM_JOURNAL_UNCERTAIN) return uncertain(j);
+    if (st != MM_JOURNAL_OK) return st;
+    (void)account(j, (seq_range){1, through});
+    j->confirmed = through;
+    j->high = through;
+    return MM_JOURNAL_OK;
+}
+
 mm_journal_status mm_journal_reclaim(mm_journal *j)
 {
     if (!j || (j->config.mode == MM_JOURNAL_RECEIVER && j->config.role != MM_CUSTODY)) return MM_JOURNAL_INVALID;

@@ -3,6 +3,7 @@
 #include "micromeerschaum/peer.h"
 #include "le.h"
 
+#include <stdint.h>
 #include <string.h>
 
 static void put16(uint8_t *p, uint16_t v)
@@ -209,6 +210,8 @@ mm_relay_action mm_relay_orphan_handle(mm_relay_orphan *o, mm_relay_msg type,
         mm_receipt rcpt;
         if (mm_receipt_decode(data, len, &rcpt) != MM_OK)
             return send_error(MM_RELAY_ERR_PROTOCOL, out);
+        if (rcpt.through > (uint64_t)INT64_MAX)
+            return send_error(MM_RELAY_ERR_REJECTED, out);
         mm_journal_status st = MM_JOURNAL_CONFLICT;
         if (rcpt.role == MM_CUSTODY && o->cfg.allow_custody) {
             st = mm_journal_confirm_custody(o->cfg.journal, o->relay_id, &rcpt);
