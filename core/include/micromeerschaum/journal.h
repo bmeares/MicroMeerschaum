@@ -213,6 +213,18 @@ mm_journal_status mm_journal_ingest(mm_journal *j, const uint8_t *records, size_
  * is covered by a loss declaration. TOO_SMALL sets *used to the required size. */
 mm_journal_status mm_journal_read(mm_journal *j, uint64_t seq, uint8_t *out,
                                   size_t cap, size_t *used);
+
+/* Streaming reader handle keeping one segment file open across consecutive
+ * sequence reads. Caller-owned (zero heap). Do not mutate or close j while
+ * a reader is open; always call mm_journal_reader_close() when finished. */
+typedef struct {
+    uint64_t _opaque[9]; /* Internal state (<= 72 B on 64-bit). */
+} mm_journal_reader;
+
+void mm_journal_reader_init(mm_journal_reader *r, mm_journal *j);
+mm_journal_status mm_journal_reader_read(mm_journal_reader *r, uint64_t seq,
+                                         uint8_t *out, size_t cap, size_t *used);
+void mm_journal_reader_close(mm_journal_reader *r);
 /* First retained record at or above from. NOT_FOUND when none remains. */
 mm_journal_status mm_journal_next(mm_journal *j, uint64_t from, uint64_t *seq);
 /* Select an original or the retained declaration accounting for a gap. */

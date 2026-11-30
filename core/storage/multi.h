@@ -19,6 +19,9 @@ mm_journal_status mm_multi_append_group(mm_multi *m, const mm_sample *rows, size
 mm_journal_status mm_multi_append_encoded(mm_multi *m, const uint8_t *records, size_t len,
                                           uint64_t first_seq, uint64_t last_seq, uint32_t boot);
 mm_journal_status mm_multi_read(mm_multi *m, uint64_t seq, uint8_t *out, size_t cap, size_t *used);
+mm_journal_status mm_multi_reader_read(mm_multi *m, mm_journal_reader *r, uint64_t seq,
+                                       uint8_t *out, size_t cap, size_t *used);
+void mm_multi_reader_close(mm_multi *m, mm_journal_reader *r);
 mm_journal_status mm_multi_next(mm_multi *m, uint64_t from, uint64_t *seq);
 mm_journal_status mm_multi_delivery_start(mm_multi *m, uint64_t from, uint64_t *seq);
 mm_journal_status mm_multi_confirm(mm_multi *m, const mm_receipt *receipt);

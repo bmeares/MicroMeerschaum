@@ -739,6 +739,311 @@ static int test_reclaim_updates_stats_and_cache(void)
     return 0;
 }
 
+static int test_reader_cross_segment_and_bounds(void)
+{
+    CHECK(sizeof(mm_journal_reader) <= 72u);
+
+    /* Safe handling of NULL, zero-initialized, and idempotent close. */
+    mm_journal_reader zr = {0};
+    uint8_t tmp[64];
+    size_t used = 99;
+    CHECK(mm_journal_reader_read(NULL, 1, tmp, sizeof tmp, &used) == MM_JOURNAL_INVALID);
+    CHECK(used == 0u);
+    CHECK(mm_journal_reader_read(&zr, 1, tmp, sizeof tmp, &used) == MM_JOURNAL_INVALID);
+    CHECK(mm_journal_reader_read(&zr, 1, tmp, sizeof tmp, NULL) == MM_JOURNAL_INVALID);
+    mm_journal_reader_close(NULL);
+    mm_journal_reader_close(&zr);
+    mm_journal_reader_close(&zr);
+
+    char sd_dir[128];
+    make_dir(sd_dir, "rdr-seg");
+
+    const char *key = "walter\x1fradar\x1fld2450";
+    mm_journal_config cfg = {
+        .stream = {310, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    /* 47 B header + 3 * (32 B + 100 B) = 443 B <= 512 B -> 3 records per segment. */
+    mm_multi_options opt = {
+        .media = {
+            {.dir = sd_dir, .segment_bytes = 512},
+        },
+        .medium_count = 1,
+    };
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &opt) == MM_JOURNAL_OK);
+
+    /* Write seqs 1..12 across 4 segments (1..3, 4..6, 7..9, 10..12),
+     * then jump floor to 20 and write seqs 20..22 (leaving gap 13..19). */
+    uint8_t payload[100];
+    uint64_t seq = 0;
+    for (uint64_t s = 1; s <= 12; s++) {
+        memset(payload, (uint8_t)s, sizeof payload);
+        CHECK(mm_journal_append(j, MM_KIND_DATA, s * 100u, 1, payload, sizeof payload, &seq) == MM_JOURNAL_OK);
+        CHECK(seq == s);
+    }
+    CHECK(mm_journal_raise_floor(j, 20u) == MM_JOURNAL_OK);
+    for (uint64_t s = 20; s <= 22; s++) {
+        memset(payload, (uint8_t)s, sizeof payload);
+        CHECK(mm_journal_append(j, MM_KIND_DATA, s * 100u, 1, payload, sizeof payload, &seq) == MM_JOURNAL_OK);
+        CHECK(seq == s);
+    }
+
+    mm_journal_reader r;
+    mm_journal_reader_init(&r, j);
+
+    /* Invalid args on live reader. */
+    CHECK(mm_journal_reader_read(&r, 0, tmp, sizeof tmp, &used) == MM_JOURNAL_INVALID);
+    CHECK(mm_journal_reader_read(&r, 1, NULL, 10, &used) == MM_JOURNAL_INVALID);
+
+    /* Consecutive cross-segment read 1..12. */
+    uint8_t buf[256];
+    for (uint64_t s = 1; s <= 12; s++) {
+        size_t len = 0;
+        CHECK(mm_journal_reader_read(&r, s, buf, sizeof buf, &len) == MM_JOURNAL_OK);
+        mm_record rec;
+        size_t consumed = 0;
+        CHECK(mm_record_decode(buf, len, &rec, &consumed) == MM_OK && consumed == len);
+        CHECK(rec.kind == MM_KIND_DATA && rec.seq == s && rec.len == sizeof payload);
+        CHECK(((const uint8_t *)rec.payload)[0] == (uint8_t)s);
+        CHECK(((const uint8_t *)rec.payload)[sizeof payload - 1] == (uint8_t)s);
+    }
+
+    /* Gap seqs 13..19 -> MM_JOURNAL_NOT_FOUND. */
+    for (uint64_t s = 13; s <= 19; s++) {
+        size_t len = 123;
+        CHECK(mm_journal_reader_read(&r, s, buf, sizeof buf, &len) == MM_JOURNAL_NOT_FOUND);
+        CHECK(len == 0u);
+    }
+
+    /* Post-gap seqs 20..22 -> MM_JOURNAL_OK. */
+    for (uint64_t s = 20; s <= 22; s++) {
+        size_t len = 0;
+        CHECK(mm_journal_reader_read(&r, s, buf, sizeof buf, &len) == MM_JOURNAL_OK);
+        mm_record rec;
+        size_t consumed = 0;
+        CHECK(mm_record_decode(buf, len, &rec, &consumed) == MM_OK);
+        CHECK(rec.seq == s && ((const uint8_t *)rec.payload)[0] == (uint8_t)s);
+    }
+
+    /* Past high -> MM_JOURNAL_NOT_FOUND. */
+    CHECK(mm_journal_reader_read(&r, 23u, buf, sizeof buf, &used) == MM_JOURNAL_NOT_FOUND);
+    CHECK(used == 0u);
+
+    /* Backwards read inside same segment and earlier segment still works. */
+    CHECK(mm_journal_reader_read(&r, 20u, buf, sizeof buf, &used) == MM_JOURNAL_OK);
+    mm_record rec;
+    size_t consumed = 0;
+    CHECK(mm_record_decode(buf, used, &rec, &consumed) == MM_OK && rec.seq == 20u);
+    CHECK(mm_journal_reader_read(&r, 5u, buf, sizeof buf, &used) == MM_JOURNAL_OK);
+    CHECK(mm_record_decode(buf, used, &rec, &consumed) == MM_OK && rec.seq == 5u);
+
+    mm_journal_reader_close(&r);
+    mm_journal_reader_close(&r); /* idempotent */
+
+    /* After close, cursor was flushed back so mm_journal_read sees seq 6 cleanly. */
+    CHECK(mm_journal_read(j, 6u, buf, sizeof buf, &used) == MM_JOURNAL_OK);
+    CHECK(mm_record_decode(buf, used, &rec, &consumed) == MM_OK && rec.seq == 6u);
+
+    mm_journal_close(j);
+    return 0;
+}
+
+static int test_reader_too_small_retry(void)
+{
+    char sd_dir[128];
+    make_dir(sd_dir, "rdr-small");
+
+    const char *key = "walter\x1fradar\x1fld2450";
+    mm_journal_config cfg = {
+        .stream = {311, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    mm_multi_options opt = {
+        .media = {
+            {.dir = sd_dir, .segment_bytes = 512},
+        },
+        .medium_count = 1,
+    };
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &opt) == MM_JOURNAL_OK);
+
+    /* Variable-sized records spanning multiple 512 B segments: payloads of 40, 80, 120, 160, 200, 60 B. */
+    const uint32_t lens[] = {40, 80, 120, 160, 200, 60};
+    uint8_t p[200];
+    uint64_t seq = 0;
+    for (size_t i = 0; i < sizeof lens / sizeof lens[0]; i++) {
+        memset(p, (uint8_t)(0x40u + i), lens[i]);
+        CHECK(mm_journal_append(j, MM_KIND_DATA, (uint64_t)(i + 1) * 100u, 1,
+                                p, lens[i], &seq) == MM_JOURNAL_OK);
+        CHECK(seq == i + 1u);
+    }
+
+    mm_journal_reader r;
+    mm_journal_reader_init(&r, j);
+
+    uint8_t buf[256];
+    for (size_t i = 0; i < sizeof lens / sizeof lens[0]; i++) {
+        uint64_t s = i + 1u;
+        size_t expected = MM_RECORD_HEADER_SIZE + lens[i];
+        size_t need = 0;
+
+        /* 1) Size probe with NULL, 0 returns MM_JOURNAL_TOO_SMALL and exact size. */
+        CHECK(mm_journal_reader_read(&r, s, NULL, 0, &need) == MM_JOURNAL_TOO_SMALL);
+        CHECK(need == expected);
+
+        /* 2) Buffer 1 byte too small returns MM_JOURNAL_TOO_SMALL without advancing past seq. */
+        need = 0;
+        CHECK(mm_journal_reader_read(&r, s, buf, expected - 1u, &need) == MM_JOURNAL_TOO_SMALL);
+        CHECK(need == expected);
+
+        /* 3) Exact-sized retry on the SAME open reader succeeds and decodes identically. */
+        need = 0;
+        CHECK(mm_journal_reader_read(&r, s, buf, expected, &need) == MM_JOURNAL_OK);
+        CHECK(need == expected);
+        mm_record rec;
+        size_t consumed = 0;
+        CHECK(mm_record_decode(buf, need, &rec, &consumed) == MM_OK && consumed == expected);
+        CHECK(rec.seq == s && rec.len == lens[i]);
+        CHECK(((const uint8_t *)rec.payload)[0] == (uint8_t)(0x40u + i));
+        CHECK(((const uint8_t *)rec.payload)[lens[i] - 1u] == (uint8_t)(0x40u + i));
+    }
+
+    /* Stop mid-stream on MM_JOURNAL_TOO_SMALL, close reader, and verify cursor flush allows
+     * a fresh reader (and mm_journal_read) to read the exact record that triggered TOO_SMALL. */
+    size_t need = 0;
+    CHECK(mm_journal_reader_read(&r, 4u, buf, 16u, &need) == MM_JOURNAL_TOO_SMALL);
+    CHECK(need == MM_RECORD_HEADER_SIZE + lens[3]);
+    mm_journal_reader_close(&r);
+
+    mm_journal_reader r2;
+    mm_journal_reader_init(&r2, j);
+    CHECK(mm_journal_reader_read(&r2, 4u, buf, need, &need) == MM_JOURNAL_OK);
+    mm_record rec;
+    size_t consumed = 0;
+    CHECK(mm_record_decode(buf, need, &rec, &consumed) == MM_OK && rec.seq == 4u);
+    CHECK(mm_journal_reader_read(&r2, 5u, buf, sizeof buf, &need) == MM_JOURNAL_OK);
+    CHECK(mm_record_decode(buf, need, &rec, &consumed) == MM_OK && rec.seq == 5u);
+    mm_journal_reader_close(&r2);
+
+    mm_journal_close(j);
+    return 0;
+}
+
+static int test_reader_cross_medium_failover_and_remount(void)
+{
+    char sd_dir[128], fl_dir[128], dest_dir[128];
+    make_dir(sd_dir, "rdr-xm-sd");
+    make_dir(fl_dir, "rdr-xm-fl");
+    make_dir(dest_dir, "rdr-xm-dst");
+
+    const char *key = "walter\x1fradar\x1fld2450";
+    mm_journal_config cfg = {
+        .stream = {312, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    uint64_t cid = mm_card_id(0x03, 0x33333333u, 0x1A2);
+    /* 47 B header + 3 * (32 + 100) = 443 B <= 512 B -> 3 records per segment. */
+    mm_multi_options opt = {
+        .media = {
+            {.dir = sd_dir, .segment_bytes = 512, .expected = true, .card_id = cid},
+            {.dir = fl_dir, .segment_bytes = 512, .expected = true},
+        },
+        .medium_count = 2,
+        .failover_threshold = 3,
+    };
+
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &opt) == MM_JOURNAL_OK);
+
+    uint8_t p[100];
+    uint64_t seq = 0;
+    /* 1) Write seqs 1..6 to primary SD (2 segments: 1..3, 4..6). */
+    for (uint64_t s = 1; s <= 6; s++) {
+        memset(p, (uint8_t)s, sizeof p);
+        CHECK(mm_journal_append(j, MM_KIND_DATA, s * 100u, 1, p, sizeof p, &seq) == MM_JOURNAL_OK);
+        CHECK(seq == s);
+    }
+
+    /* 2) Trigger failover to fallback flash and write seqs 7..12 (2 segments: 7..9, 10..12). */
+    barrier_ctl bc = {.fail_remaining = 3};
+    mm_journal_set_barrier(j, fail_barrier, &bc);
+    memset(p, 7, sizeof p);
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 700u, 1, p, sizeof p, &seq) == MM_JOURNAL_IO);
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 700u, 1, p, sizeof p, &seq) == MM_JOURNAL_IO);
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 700u, 1, p, sizeof p, &seq) == MM_JOURNAL_IO);
+
+    mm_multi_stats st;
+    CHECK(mm_journal_multi_stats(j, &st) && st.active_medium == 1u && st.primary_through == 6u);
+    for (uint64_t s = 7; s <= 12; s++) {
+        memset(p, (uint8_t)s, sizeof p);
+        CHECK(mm_journal_append(j, MM_KIND_DATA, s * 100u, 1, p, sizeof p, &seq) == MM_JOURNAL_OK);
+        CHECK(seq == s);
+    }
+
+    /* Stream 1..12 across SD -> flash boundary while primary_through == 6. */
+    mm_journal_reader r;
+    mm_journal_reader_init(&r, j);
+    uint8_t buf[256];
+    for (uint64_t s = 1; s <= 12; s++) {
+        size_t len = 0;
+        CHECK(mm_journal_reader_read(&r, s, buf, sizeof buf, &len) == MM_JOURNAL_OK);
+        mm_record rec;
+        size_t consumed = 0;
+        CHECK(mm_record_decode(buf, len, &rec, &consumed) == MM_OK && consumed == len);
+        CHECK(rec.seq == s && rec.len == sizeof p && ((const uint8_t *)rec.payload)[0] == (uint8_t)s);
+    }
+    mm_journal_reader_close(&r);
+
+    /* 3) Trust and remount primary SD, write seqs 13..18 on SD (interleaved SD -> flash -> SD). */
+    CHECK(mm_journal_trust_primary(j));
+    CHECK(mm_journal_mount_primary(j, sd_dir, cid, NULL, NULL) == MM_MOUNT_JOURNAL);
+    for (uint64_t s = 13; s <= 18; s++) {
+        memset(p, (uint8_t)s, sizeof p);
+        CHECK(mm_journal_append(j, MM_KIND_DATA, s * 100u, 1, p, sizeof p, &seq) == MM_JOURNAL_OK);
+        CHECK(seq == s);
+    }
+
+    /* Stream 1..18 through one reader: SD(1..6) -> flash(7..12) -> SD(13..18). */
+    mm_journal_reader_init(&r, j);
+    for (uint64_t s = 1; s <= 18; s++) {
+        size_t len = 0;
+        CHECK(mm_journal_reader_read(&r, s, buf, sizeof buf, &len) == MM_JOURNAL_OK);
+        mm_record rec;
+        size_t consumed = 0;
+        CHECK(mm_record_decode(buf, len, &rec, &consumed) == MM_OK && consumed == len);
+        CHECK(rec.seq == s && rec.len == sizeof p && ((const uint8_t *)rec.payload)[0] == (uint8_t)s);
+    }
+    size_t past = 42;
+    CHECK(mm_journal_reader_read(&r, 19u, buf, sizeof buf, &past) == MM_JOURNAL_NOT_FOUND && past == 0u);
+    mm_journal_reader_close(&r);
+
+    /* Deliver 1..18 via mm_send_window with a tight batch buffer forcing multiple batches
+     * across segments and media (exercises mm_peer_batch + TOO_SMALL break + reader close). */
+    mm_journal_config dcfg = cfg;
+    dcfg.mode = MM_JOURNAL_RECEIVER;
+    mm_journal *dest = NULL;
+    CHECK(mm_journal_open(&dest, dest_dir, &dcfg, true) == MM_JOURNAL_OK);
+    loopback_ctx lc = {dest, 312, 0};
+    uint8_t batch_buf[512]; /* fits ~3 records per batch -> 6 batches */
+    mm_send_result sr = {0};
+    CHECK(mm_send_window(j, 5460545, loopback_exchange, &lc, batch_buf, sizeof batch_buf, 16, &sr) == MM_JOURNAL_OK);
+    CHECK(sr.through == 18u && sr.batches >= 5u && mm_journal_prefix(dest) == 18u);
+
+    mm_journal_close(dest);
+    mm_journal_close(j);
+    return 0;
+}
+
 int main(void)
 {
     if (test_failover_cid_holdoff_and_multimedium_read()) return 1;
@@ -748,5 +1053,8 @@ int main(void)
     if (test_retire_cross_medium_eviction_accuracy()) return 1;
     if (test_retire_cache_refill_over_16()) return 1;
     if (test_reclaim_updates_stats_and_cache()) return 1;
+    if (test_reader_cross_segment_and_bounds()) return 1;
+    if (test_reader_too_small_retry()) return 1;
+    if (test_reader_cross_medium_failover_and_remount()) return 1;
     return 0;
 }
