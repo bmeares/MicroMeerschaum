@@ -23,12 +23,32 @@ extern "C" {
  * SD write failures and failover to flash). */
 typedef struct mm_buffered_journal mm_buffered_journal;
 
+/* Controls whether ring overflow synthesizes binary v1 MM_KIND_LOSS
+ * (MM_LOSS_MISSED) wire records when ring space returns.
+ *
+ * A journal stack can synthesize two binary v1 MM_KIND_LOSS record kinds:
+ *   - MM_LOSS_EVICTED on multi-medium retire/skip gaps, gated by
+ *     mm_multi_options.emit_gap_loss.
+ *   - MM_LOSS_MISSED on buffered ring overflow, gated by missed_loss below.
+ *
+ * With the zero-initialized default MM_BUFFERED_LOSS_INHERIT, a single flag
+ * (mm_multi_options.emit_gap_loss = false) suppresses both synthesized binary
+ * loss record kinds on a multi-medium journal; on non-multi journals (directory
+ * or MMJV volume), INHERIT emits MM_LOSS_MISSED unless explicitly suppressed.
+ * Dropped samples are always counted in mm_buffered_stats.ring_drops. */
+typedef enum {
+    MM_BUFFERED_LOSS_INHERIT = 0, /* Match underlying multi-medium emit_gap_loss (emit on non-multi journals). */
+    MM_BUFFERED_LOSS_EMIT = 1,    /* Always emit MM_LOSS_MISSED records after ring overflow. */
+    MM_BUFFERED_LOSS_SUPPRESS = 2 /* Count drops in stats only; never emit MM_LOSS_MISSED records. */
+} mm_buffered_loss_mode;
+
 typedef struct {
     uint8_t *ring_buf;             /* Optional caller-placed buffer (e.g. PSRAM). */
     size_t ring_capacity;          /* Required: >= 256 bytes (e.g. 1 MiB). */
     const mm_allocator *allocator; /* Used for struct (and ring_buf if NULL). */
     uint32_t flush_interval_ms;    /* Declared loss window in ms (0 -> 30000). */
     uint8_t high_water_percent;    /* Trigger need_flush at this % full (0 -> 50). */
+    mm_buffered_loss_mode missed_loss; /* MM_LOSS_MISSED gating on ring overflow (0 -> INHERIT). */
 } mm_buffered_options;
 
 typedef struct {
@@ -46,9 +66,12 @@ mm_journal_status mm_buffered_open(mm_buffered_journal **out, mm_journal *journa
                                    const mm_buffered_options *options);
 void mm_buffered_close(mm_buffered_journal *bj);
 
-/* Lock-free SPSC producer append. Returns MM_JOURNAL_FULL on overflow (counting
- * missed samples for subsequent MM_LOSS_MISSED emission). Sets *need_flush true
- * when ring usage reaches high_water_percent. */
+/* Lock-free SPSC producer append. Returns MM_JOURNAL_FULL on overflow (always
+ * counting drops in mm_buffered_stats.ring_drops and setting *need_flush true;
+ * emitting a binary MM_KIND_LOSS / MM_LOSS_MISSED record on subsequent space
+ * recovery only when enabled by options->missed_loss and, under
+ * MM_BUFFERED_LOSS_INHERIT, mm_multi_options.emit_gap_loss). Sets *need_flush
+ * true when ring usage reaches high_water_percent. */
 mm_journal_status mm_buffered_append(mm_buffered_journal *bj, mm_kind kind,
                                      uint64_t mono_us, uint32_t boot,
                                      const void *payload, uint32_t len,
