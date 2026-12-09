@@ -1268,8 +1268,12 @@ static int test_buffered_idle_producer_eviction_drains(void)
     CHECK(mm_journal_high(j) == 8u);
 
     uint64_t dstart = 0;
+    mm_multi_stats rst;
+    CHECK(mm_journal_multi_stats(j, &rst) && !rst.eviction_requested);
     CHECK(mm_journal_delivery_start(j, 1u, &dstart) == MM_JOURNAL_BUSY);
+    CHECK(mm_journal_multi_stats(j, &rst) && rst.eviction_requested);
     CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_multi_stats(j, &rst) && !rst.eviction_requested);
     CHECK(mm_journal_high(j) == 9u);
     CHECK(mm_journal_delivery_start(j, 1u, &dstart) == MM_JOURNAL_OK && dstart == 9u);
 

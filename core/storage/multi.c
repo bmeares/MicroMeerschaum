@@ -1719,6 +1719,7 @@ void mm_multi_stats_get(const mm_multi *m, mm_multi_stats *out)
         .recovered_tail = m->recovered_tail,
         .high = m->high,
         .primary_failures = m->primary_failures,
+        .eviction_requested = m->buffered_evict_first != 0u,
     };
 }
 
