@@ -566,5 +566,6 @@ void mm_buffered_stats_get(const mm_buffered_journal *bj, mm_buffered_stats *out
         .flushes = atomic_load_explicit(&bj->flushes, memory_order_relaxed),
         .ring_drops = atomic_load_explicit(&bj->total_drops, memory_order_relaxed),
         .flush_errors = atomic_load_explicit(&bj->flush_errors, memory_order_relaxed),
+        .producer_next_seq = atomic_load_explicit(&bj->producer_next_pub, memory_order_acquire),
     };
 }

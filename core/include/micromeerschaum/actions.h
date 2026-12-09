@@ -11,7 +11,7 @@ extern "C" {
 
 /* Use the same limits in all translation units. The line length excludes its terminator. */
 #ifndef MM_VERSION
-#define MM_VERSION "0.3.6"
+#define MM_VERSION "0.3.7"
 #endif
 #ifndef MM_ACTION_MAX_LINE
 #define MM_ACTION_MAX_LINE 4224u

@@ -1285,8 +1285,13 @@ static int test_buffered_idle_producer_eviction_drains(void)
     CHECK(sc.monotone_ok && sr.through == 9u && mm_journal_prefix(dest) == 9u);
 
     /* Producer wakes up later: must get seq 10 (no collision with seq 9!). */
+    mm_buffered_stats pst;
+    mm_buffered_stats_get(bj, &pst);
+    CHECK(pst.producer_next_seq == 9u && pst.appended_records == 8u);
     memset(payload, 0xAA, sizeof payload);
     CHECK(mm_buffered_append(bj, MM_KIND_DATA, 1000u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    mm_buffered_stats_get(bj, &pst);
+    CHECK(pst.producer_next_seq == 11u && pst.appended_records == 9u);
     CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
     CHECK(mm_journal_high(j) == 10u);
 
@@ -1294,6 +1299,8 @@ static int test_buffered_idle_producer_eviction_drains(void)
     CHECK(mm_buffered_raise_floor(bj, 20u) == MM_JOURNAL_OK);
     memset(payload, 0xBB, sizeof payload);
     CHECK(mm_buffered_append(bj, MM_KIND_DATA, 2000u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    mm_buffered_stats_get(bj, &pst);
+    CHECK(pst.producer_next_seq == 21u);
     CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
     CHECK(mm_journal_high(j) == 20u);
 
