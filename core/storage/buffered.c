@@ -14,6 +14,7 @@ mm_multi *mm_journal_multi_handle(mm_journal *j);
 
 struct mm_buffered_journal {
     mm_journal *journal;
+    mm_multi *multi;
     const mm_allocator *alloc;
     uint8_t *buf;
     size_t cap;
@@ -28,6 +29,7 @@ struct mm_buffered_journal {
 
     /* Producer-side staging sequence & floor coordination. */
     uint64_t producer_next_seq;
+    uint64_t evict_emitted_gen;
     _Atomic uint64_t floor_wanted;
     uint32_t default_boot;
 
@@ -131,6 +133,12 @@ mm_journal_status mm_buffered_open(mm_buffered_journal **out, mm_journal *journa
     atomic_init(&bj->flush_errors, 0u);
 
     if (m) {
+        if (!mm_multi_claim_buffered(m, &bj->multi)) {
+            mm_free(alloc, bj->scratch);
+            if (bj->owns_buf) mm_free(alloc, bj->buf);
+            mm_free(alloc, bj);
+            return MM_JOURNAL_BUSY;
+        }
         bj->producer_next_seq = mm_multi_next_seq(m);
         bj->default_boot = mm_multi_boot(m);
     } else {
@@ -146,6 +154,7 @@ mm_journal_status mm_buffered_open(mm_buffered_journal **out, mm_journal *journa
 void mm_buffered_close(mm_buffered_journal *bj)
 {
     if (!bj) return;
+    if (bj->multi) mm_multi_release_buffered(bj->multi);
     const mm_allocator *alloc = bj->alloc;
     mm_free(alloc, bj->scratch);
     if (bj->owns_buf) mm_free(alloc, bj->buf);
@@ -194,6 +203,25 @@ mm_journal_status mm_buffered_append(mm_buffered_journal *bj, mm_kind kind,
     if (!bj || (len && !payload) || len > MM_RECORD_MAX_PAYLOAD ||
         (kind != MM_KIND_DATA && kind != MM_KIND_LOSS))
         return MM_JOURNAL_INVALID;
+
+    /* Materialize any pending multi-medium eviction range before this record
+     * so the buffered producer stays the sole sequence allocator. */
+    mm_multi *m = bj->multi;
+    if (m) {
+        uint64_t ev_first = 0u, ev_last = 0u, ev_gen = 0u;
+        if (mm_multi_peek_pending_eviction(m, bj->evict_emitted_gen,
+                                           &ev_first, &ev_last, &ev_gen)) {
+            uint64_t floor = atomic_load_explicit(&bj->floor_wanted, memory_order_acquire);
+            uint64_t cand_seq = floor > bj->producer_next_seq ? floor : bj->producer_next_seq;
+            uint8_t loss_payload[MM_LOSS_SIZE];
+            mm_loss loss = {MM_LOSS_EVICTED, ev_first, ev_last};
+            if (mm_loss_encode(loss_payload, &loss, cand_seq) == MM_OK &&
+                push_wire_record(bj, MM_KIND_LOSS, mono_us, boot,
+                                 loss_payload, MM_LOSS_SIZE, need_flush)) {
+                bj->evict_emitted_gen = ev_gen;
+            }
+        }
+    }
 
     /* If earlier samples were dropped on ring overflow, materialize MM_LOSS_MISSED
      * before this new observation as soon as ring space permits (when enabled). */

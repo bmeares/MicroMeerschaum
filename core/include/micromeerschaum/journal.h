@@ -98,8 +98,9 @@ typedef struct {
     void *ctx;
 } mm_medium_config;
 
-/* Optional persistence hooks (e.g. ESP-IDF NVS) for floor, boot, sd_bad and acked.
- * When NULL, multi-medium stores persist checksummed metadata in a file. */
+/* Optional persistence hooks (e.g. ESP-IDF NVS) for floor, boot, sd_bad, acked,
+ * evict_first and evict_last. When NULL, multi-medium stores persist checksummed
+ * metadata in a file. */
 typedef struct {
     bool (*get_u64)(void *ctx, const char *key, uint64_t *out);
     bool (*set_u64)(void *ctx, const char *key, uint64_t value);

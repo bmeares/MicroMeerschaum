@@ -40,5 +40,12 @@ uint64_t mm_multi_next_seq(const mm_multi *m);
 uint32_t mm_multi_boot(const mm_multi *m);
 size_t mm_multi_active_medium(const mm_multi *m);
 bool mm_multi_emit_gap_loss(const mm_multi *m);
+/* Claim or release buffered-journal ownership of seq allocation.
+ * owner_slot is cleared if mm_multi_close() runs before mm_buffered_close(). */
+bool mm_multi_claim_buffered(mm_multi *m, mm_multi **owner_slot);
+void mm_multi_release_buffered(mm_multi *m);
+bool mm_multi_peek_pending_eviction(const mm_multi *m, uint64_t last_seen_gen,
+                                    uint64_t *first_out, uint64_t *last_out,
+                                    uint64_t *gen_out);
 
 #endif

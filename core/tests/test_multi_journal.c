@@ -4,6 +4,9 @@
 #include "micromeerschaum/journal.h"
 #include "micromeerschaum/peer.h"
 #include "micromeerschaum/sender.h"
+#include "../storage/multi.h"
+
+mm_multi *mm_journal_multi_handle(mm_journal *j);
 
 #include <dirent.h>
 #include <errno.h>
@@ -1808,6 +1811,91 @@ static int test_cold_reader_too_small_and_straddle_next(void)
     return 0;
 }
 
+static int test_non_monotonic_write_refused_and_segments_intact(void)
+{
+    char dir[128];
+    make_dir(dir, "nonmono");
+
+    const char *key = "sensor\x1f" "mono\x1f" "loc";
+    mm_journal_config cfg = {
+        .stream = {601, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    mm_multi_options opt = {
+        .media = {
+            {.dir = dir, .segment_bytes = 512, .expected = true},
+        },
+        .medium_count = 1,
+        .emit_gap_loss = true,
+    };
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &opt) == MM_JOURNAL_OK);
+
+    /* Append 4 records (200 B each) across two 512 B segments: 1..2 and 3..4. */
+    uint8_t payload[200];
+    uint64_t seq = 0;
+    for (uint64_t s = 1u; s <= 4u; s++) {
+        memset(payload, (uint8_t)(0x30u + s), sizeof payload);
+        CHECK(mm_journal_append(j, MM_KIND_DATA, s * 100u, 1, payload, sizeof payload, &seq) == MM_JOURNAL_OK);
+        CHECK(seq == s);
+    }
+    CHECK(mm_journal_high(j) == 4u);
+
+    mm_multi *m = mm_journal_multi_handle(j);
+    CHECK(m != NULL);
+
+    /* Attempt non-monotonic writes at seq == high (4), open segment start (3),
+     * and closed segment start (1). Each must be refused with MM_JOURNAL_CONFLICT
+     * and leave committed segments untouched. */
+    const uint64_t bad_seqs[3] = {4u, 3u, 1u};
+    for (size_t i = 0; i < 3u; i++) {
+        uint8_t bad_frame[MM_RECORD_HEADER_SIZE + sizeof payload];
+        memset(bad_frame + MM_RECORD_HEADER_SIZE, 0xEE, sizeof payload);
+        CHECK(mm_record_header(bad_frame, MM_KIND_DATA, bad_seqs[i], 9999u, 1,
+                               bad_frame + MM_RECORD_HEADER_SIZE, sizeof payload) == MM_OK);
+        mm_journal_status st = mm_multi_append_encoded(m, bad_frame, sizeof bad_frame,
+                                                       bad_seqs[i], bad_seqs[i], 1);
+        CHECK(st == MM_JOURNAL_CONFLICT);
+        CHECK(mm_journal_high(j) == 4u);
+    }
+
+    /* All 4 committed records must read back with their exact original payloads. */
+    for (uint64_t s = 1u; s <= 4u; s++) {
+        uint8_t wire[300];
+        size_t used = 0;
+        CHECK(mm_journal_read(j, s, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+        mm_record rec;
+        size_t consumed = 0;
+        CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK);
+        CHECK(rec.kind == MM_KIND_DATA && rec.seq == s && rec.len == sizeof payload);
+        for (size_t b = 0; b < sizeof payload; b++)
+            CHECK(((const uint8_t *)rec.payload)[b] == (uint8_t)(0x30u + s));
+    }
+
+    /* A subsequent monotonic write at seq 5 (> high) still succeeds. */
+    uint8_t good_frame[MM_RECORD_HEADER_SIZE + sizeof payload];
+    memset(good_frame + MM_RECORD_HEADER_SIZE, 0x35, sizeof payload);
+    CHECK(mm_record_header(good_frame, MM_KIND_DATA, 5u, 500u, 1,
+                           good_frame + MM_RECORD_HEADER_SIZE, sizeof payload) == MM_OK);
+    CHECK(mm_multi_append_encoded(m, good_frame, sizeof good_frame, 5u, 5u, 1) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 5u);
+
+    uint8_t wire[300];
+    size_t used = 0;
+    mm_record rec;
+    size_t consumed = 0;
+    CHECK(mm_journal_read(j, 5u, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+    CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK && rec.seq == 5u);
+    CHECK(((const uint8_t *)rec.payload)[0] == 0x35);
+
+    mm_journal_close(j);
+    cleanup_test_dir(dir);
+    return 0;
+}
+
 int main(void)
 {
     if (test_failover_cid_holdoff_and_multimedium_read()) return 1;
@@ -1828,5 +1916,6 @@ int main(void)
     if (test_cold_seek_large_payload_and_probe_across_segments()) return 1;
     if (test_cold_reader_eof_then_append_same_reader()) return 1;
     if (test_cold_reader_too_small_and_straddle_next()) return 1;
+    if (test_non_monotonic_write_refused_and_segments_intact()) return 1;
     return 0;
 }

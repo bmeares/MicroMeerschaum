@@ -5,6 +5,7 @@
 #include "micromeerschaum/peer.h"
 #include "micromeerschaum/sender.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -660,6 +661,475 @@ static int test_missed_loss_over_volume_journal(void)
     return 0;
 }
 
+static void cleanup_test_dir(const char *path)
+{
+    DIR *d = opendir(path);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char full[256];
+        if (snprintf(full, sizeof full, "%s/%s", path, e->d_name) < (int)sizeof full)
+            (void)remove(full);
+    }
+    closedir(d);
+    (void)rmdir(path);
+}
+
+typedef struct {
+    int low_remaining;
+} countdown_space;
+
+static bool countdown_free_space(void *ctx, uint64_t *total_bytes, uint64_t *free_bytes)
+{
+    countdown_space *cs = ctx;
+    *total_bytes = 1000u;
+    if (cs->low_remaining > 0) {
+        cs->low_remaining--;
+        *free_bytes = 100u;
+    } else {
+        *free_bytes = 800u;
+    }
+    return true;
+}
+
+typedef struct {
+    mm_journal *dest;
+    uint64_t sender;
+    uint64_t prev_through;
+    uint32_t exchanges;
+    bool monotone_ok;
+} strict_drain_ctx;
+
+static mm_journal_status strict_drain_exchange(void *ctx, const uint8_t *data, size_t len,
+                                               uint8_t *reply, size_t cap, size_t *reply_len)
+{
+    strict_drain_ctx *sc = ctx;
+    mm_journal_status st = mm_peer_receive(sc->dest, sc->sender, data, len, reply, cap, reply_len);
+    if (st != MM_JOURNAL_OK) return st;
+    mm_receipt rcpt;
+    if (mm_receipt_decode(reply, *reply_len, &rcpt) != MM_OK) return MM_JOURNAL_CORRUPT;
+    if (rcpt.through <= sc->prev_through) sc->monotone_ok = false;
+    sc->prev_through = rcpt.through;
+    sc->exchanges++;
+    return MM_JOURNAL_OK;
+}
+
+typedef struct {
+    uint64_t floor, boot, sd_bad, acked, evict_first, evict_last;
+    bool has_floor, has_boot, has_sd_bad, has_acked, has_evict_first, has_evict_last;
+} kv_meta_state;
+
+static bool kv_meta_get(void *ctx, const char *key, uint64_t *out)
+{
+    kv_meta_state *m = ctx;
+    if (!strcmp(key, "floor") && m->has_floor) { *out = m->floor; return true; }
+    if (!strcmp(key, "boot") && m->has_boot) { *out = m->boot; return true; }
+    if (!strcmp(key, "sd_bad") && m->has_sd_bad) { *out = m->sd_bad; return true; }
+    if (!strcmp(key, "acked") && m->has_acked) { *out = m->acked; return true; }
+    if (!strcmp(key, "evict_first") && m->has_evict_first) { *out = m->evict_first; return true; }
+    if (!strcmp(key, "evict_last") && m->has_evict_last) { *out = m->evict_last; return true; }
+    return false;
+}
+
+static bool kv_meta_set(void *ctx, const char *key, uint64_t value)
+{
+    kv_meta_state *m = ctx;
+    if (!strcmp(key, "floor")) { m->floor = value; m->has_floor = true; return true; }
+    if (!strcmp(key, "boot")) { m->boot = value; m->has_boot = true; return true; }
+    if (!strcmp(key, "sd_bad")) { m->sd_bad = value; m->has_sd_bad = true; return true; }
+    if (!strcmp(key, "acked")) { m->acked = value; m->has_acked = true; return true; }
+    if (!strcmp(key, "evict_first")) { m->evict_first = value; m->has_evict_first = true; return true; }
+    if (!strcmp(key, "evict_last")) { m->evict_last = value; m->has_evict_last = true; return true; }
+    return false;
+}
+
+static bool kv_meta_erase(void *ctx, const char *key)
+{
+    kv_meta_state *m = ctx;
+    bool had = false;
+    if (!strcmp(key, "floor")) { had = m->has_floor; m->has_floor = false; m->floor = 0; }
+    else if (!strcmp(key, "boot")) { had = m->has_boot; m->has_boot = false; m->boot = 0; }
+    else if (!strcmp(key, "sd_bad")) { had = m->has_sd_bad; m->has_sd_bad = false; m->sd_bad = 0; }
+    else if (!strcmp(key, "acked")) { had = m->has_acked; m->has_acked = false; m->acked = 0; }
+    else if (!strcmp(key, "evict_first")) { had = m->has_evict_first; m->has_evict_first = false; m->evict_first = 0; }
+    else if (!strcmp(key, "evict_last")) { had = m->has_evict_last; m->has_evict_last = false; m->evict_last = 0; }
+    return had;
+}
+
+static int test_buffered_eviction_interleaving_strict_receiver(void)
+{
+    char sd_dir[128] = "/tmp/mm-buf-ev-sd-XXXXXX";
+    char ds_dir[128] = "/tmp/mm-buf-ev-ds-XXXXXX";
+    CHECK(mkdtemp(sd_dir) && mkdtemp(ds_dir));
+
+    const char *key = "sensor\x1f" "ev\x1f" "loc";
+    mm_journal_config cfg = {
+        .stream = {501, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    countdown_space cs = {.low_remaining = 0};
+    mm_multi_options mopt = {
+        .media = {
+            {.dir = sd_dir, .segment_bytes = 512, .min_free_percent = 25,
+             .expected = true, .free_space = countdown_free_space, .ctx = &cs},
+        },
+        .medium_count = 1,
+        .emit_gap_loss = true,
+    };
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &mopt) == MM_JOURNAL_OK);
+
+    uint8_t ring[4096];
+    mm_buffered_options bopt = {
+        .ring_buf = ring,
+        .ring_capacity = sizeof ring,
+        .high_water_percent = 90,
+    };
+    mm_buffered_journal *bj = NULL;
+    CHECK(mm_buffered_open(&bj, j, &bopt) == MM_JOURNAL_OK);
+
+    /* 39 B segment header + 2 * (32 + 200) = 503 B <= 512 B -> 2 records per segment. */
+    uint8_t payload[200];
+    bool need_flush = false;
+    for (uint64_t seg = 0; seg < 3u; seg++) {
+        for (uint64_t k = 0; k < 2u; k++) {
+            uint64_t n = seg * 2u + k + 1u;
+            memset(payload, (uint8_t)(0x10u + n), sizeof payload);
+            CHECK(mm_buffered_append(bj, MM_KIND_DATA, n * 100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+        }
+        CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    }
+    CHECK(mm_journal_high(j) == 6u);
+
+    /* Stage records 7 and 8, drop free space so 2 segments (1..2 and 3..4) retire
+     * during flush. mm_multi must NOT emit at seq 9 behind the producer's back. */
+    for (uint64_t n = 7u; n <= 8u; n++) {
+        memset(payload, (uint8_t)(0x10u + n), sizeof payload);
+        CHECK(mm_buffered_append(bj, MM_KIND_DATA, n * 100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    }
+    cs.low_remaining = 2;
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+
+    mm_multi_stats mst;
+    CHECK(mm_journal_multi_stats(j, &mst));
+    CHECK(mst.retired_segments == 2u);
+    CHECK(mm_journal_high(j) == 8u);
+
+    /* Interleave a delivery probe before the producer runs again: must not allocate seq 9. */
+    uint64_t dstart = 0;
+    CHECK(mm_journal_delivery_start(j, 1u, &dstart) == MM_JOURNAL_BUSY);
+    CHECK(mm_journal_high(j) == 8u);
+
+    /* Next producer append materializes coalesced MM_LOSS_EVICTED(1..4) at seq 9,
+     * followed by the new DATA record at seq 10. */
+    memset(payload, 0xA9, sizeof payload);
+    CHECK(mm_buffered_append(bj, MM_KIND_DATA, 900u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 10u);
+
+    CHECK(mm_journal_delivery_start(j, 1u, &dstart) == MM_JOURNAL_OK && dstart == 9u);
+
+    /* Deliver through strict conflict-checking receiver (same receiver as test_delivery.c). */
+    mm_journal_config dcfg = cfg;
+    dcfg.mode = MM_JOURNAL_RECEIVER;
+    mm_journal *dest = NULL;
+    CHECK(mm_journal_open(&dest, ds_dir, &dcfg, true) == MM_JOURNAL_OK);
+
+    strict_drain_ctx sc = {dest, 501, 0, 0, true};
+    uint8_t batch_buf[4096];
+    mm_send_result sr = {0};
+    CHECK(mm_send_window(j, 5460545, strict_drain_exchange, &sc, batch_buf, sizeof batch_buf, 16, &sr) == MM_JOURNAL_OK);
+    CHECK(sc.monotone_ok);
+    CHECK(sr.through == 10u && mm_journal_confirmed(j) == 10u && mm_journal_prefix(dest) == 10u);
+
+    /* Verify seq 9 is MM_LOSS_EVICTED(1..4) and retained data records match byte-for-byte. */
+    uint8_t wire[300];
+    size_t used = 0;
+    mm_record rec;
+    size_t consumed = 0;
+    CHECK(mm_journal_read(dest, 9u, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+    CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK && rec.kind == MM_KIND_LOSS && rec.seq == 9u);
+    mm_loss loss;
+    CHECK(mm_loss_decode(rec.payload, rec.len, rec.seq, &loss) == MM_OK);
+    CHECK(loss.kind == MM_LOSS_EVICTED && loss.first == 1u && loss.last == 4u);
+
+    for (uint64_t s = 5u; s <= 8u; s++) {
+        CHECK(mm_journal_read(dest, s, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+        CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK && rec.kind == MM_KIND_DATA && rec.seq == s);
+        CHECK(rec.len == sizeof payload && ((const uint8_t *)rec.payload)[0] == (uint8_t)(0x10u + s));
+    }
+    CHECK(mm_journal_read(dest, 10u, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+    CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK && rec.kind == MM_KIND_DATA && rec.seq == 10u);
+    CHECK(rec.len == sizeof payload && ((const uint8_t *)rec.payload)[0] == 0xA9);
+
+    /* Phase 2: interleave delivery probe on a floor-jump gap (11..19) while buffered appends run. */
+    CHECK(mm_buffered_raise_floor(bj, 20u) == MM_JOURNAL_OK);
+    memset(payload, 0xB4, sizeof payload);
+    CHECK(mm_buffered_append(bj, MM_KIND_DATA, 2000u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 20u);
+
+    /* Delivery probe sees gap 11..19: must defer to producer instead of writing at seq 21. */
+    CHECK(mm_journal_delivery_start(j, 11u, &dstart) == MM_JOURNAL_BUSY);
+    CHECK(mm_journal_high(j) == 20u);
+
+    memset(payload, 0xB5, sizeof payload);
+    CHECK(mm_buffered_append(bj, MM_KIND_DATA, 2100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 22u);
+    CHECK(mm_journal_delivery_start(j, 11u, &dstart) == MM_JOURNAL_OK && dstart == 21u);
+
+    CHECK(mm_send_window(j, 5460545, strict_drain_exchange, &sc, batch_buf, sizeof batch_buf, 16, &sr) == MM_JOURNAL_OK);
+    CHECK(sc.monotone_ok);
+    CHECK(sr.through == 22u && mm_journal_confirmed(j) == 22u && mm_journal_prefix(dest) == 22u);
+
+    CHECK(mm_journal_read(dest, 21u, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+    CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK && rec.kind == MM_KIND_LOSS && rec.seq == 21u);
+    CHECK(mm_loss_decode(rec.payload, rec.len, rec.seq, &loss) == MM_OK);
+    CHECK(loss.kind == MM_LOSS_EVICTED && loss.first == 11u && loss.last == 19u);
+
+    mm_journal_close(dest);
+    mm_buffered_close(bj);
+    mm_journal_close(j);
+    cleanup_test_dir(sd_dir);
+    cleanup_test_dir(ds_dir);
+    return 0;
+}
+
+static int test_buffered_inflight_multichunk_retire_and_coalesce(void)
+{
+    char sd_dir[128] = "/tmp/mm-buf-mc-sd-XXXXXX";
+    char ds_dir[128] = "/tmp/mm-buf-mc-ds-XXXXXX";
+    CHECK(mkdtemp(sd_dir) && mkdtemp(ds_dir));
+
+    const char *key = "sensor\x1f" "mc\x1f" "loc";
+    mm_journal_config cfg = {
+        .stream = {504, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    countdown_space cs = {.low_remaining = 0};
+    mm_multi_options mopt = {
+        .media = {
+            {.dir = sd_dir, .segment_bytes = 2048, .min_free_percent = 25,
+             .expected = true, .free_space = countdown_free_space, .ctx = &cs},
+        },
+        .medium_count = 1,
+        .emit_gap_loss = true,
+    };
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &mopt) == MM_JOURNAL_OK);
+
+    /* 32 KiB ring (> 16 KiB FLUSH_CHUNK_CAP) so one flush writes multiple chunks
+     * while later records are already staged in the ring with assigned seqs. */
+    uint8_t *ring = malloc(32768u);
+    CHECK(ring != NULL);
+    mm_buffered_options bopt = {
+        .ring_buf = ring,
+        .ring_capacity = 32768u,
+        .high_water_percent = 95,
+    };
+    mm_buffered_journal *bj = NULL;
+    CHECK(mm_buffered_open(&bj, j, &bopt) == MM_JOURNAL_OK);
+
+    /* Create 4 segments of 20 records each (seqs 1..80; 71 B wire record -> ~1460 B/seg). */
+    uint8_t payload[39];
+    bool need_flush = false;
+    for (uint64_t seg = 0; seg < 4u; seg++) {
+        for (uint64_t k = 0; k < 20u; k++) {
+            uint64_t n = seg * 20u + k + 1u;
+            memset(payload, (uint8_t)(n & 0xffu), sizeof payload);
+            CHECK(mm_buffered_append(bj, MM_KIND_DATA, n * 10u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+        }
+        CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    }
+    CHECK(mm_journal_high(j) == 80u);
+
+    /* Stage 260 records (260 * 71 = 18,460 B > 16,384 B flush chunk) in flight
+     * BEFORE flushing. Chunk 1 triggers segment retirement while Chunk 2 is
+     * already sitting in the ring with seqs assigned by the producer. */
+    for (uint64_t n = 81u; n <= 340u; n++) {
+        memset(payload, (uint8_t)(n & 0xffu), sizeof payload);
+        CHECK(mm_buffered_append(bj, MM_KIND_DATA, n * 10u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    }
+    /* Retire 2 segments (1..20 and 21..40) across the rollover during Chunk 1. */
+    cs.low_remaining = 2;
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 340u);
+
+    /* Stage one more append: materializes MM_LOSS_EVICTED(1..40) at seq 341 and DATA at 342.
+     * Simultaneously trigger retirement of segment 41..60 during THIS flush so the
+     * pending eviction expands to (1..60) and is NOT prematurely cleared by (1..40). */
+    memset(payload, 0xE1, sizeof payload);
+    CHECK(mm_buffered_append(bj, MM_KIND_DATA, 3410u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    cs.low_remaining = 1;
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 342u);
+
+    /* Next append emits the expanded MM_LOSS_EVICTED(1..60) at seq 343 and DATA at 344. */
+    memset(payload, 0xE2, sizeof payload);
+    CHECK(mm_buffered_append(bj, MM_KIND_DATA, 3430u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 344u);
+
+    /* Deliver everything through strict receiver; prefix must advance monotonically to 344. */
+    mm_journal_config dcfg = cfg;
+    dcfg.mode = MM_JOURNAL_RECEIVER;
+    mm_journal *dest = NULL;
+    CHECK(mm_journal_open(&dest, ds_dir, &dcfg, true) == MM_JOURNAL_OK);
+
+    strict_drain_ctx sc = {dest, 504, 0, 0, true};
+    uint8_t *batch_buf = malloc(16384u);
+    CHECK(batch_buf != NULL);
+    mm_send_result sr = {0};
+    CHECK(mm_send_window(j, 5460545, strict_drain_exchange, &sc, batch_buf, 16384u, 32, &sr) == MM_JOURNAL_OK);
+    CHECK(sc.monotone_ok);
+    CHECK(sr.through == 344u && mm_journal_confirmed(j) == 344u && mm_journal_prefix(dest) == 344u);
+
+    uint8_t wire[128];
+    size_t used = 0;
+    mm_record rec;
+    size_t consumed = 0;
+    mm_loss loss;
+    CHECK(mm_journal_read(dest, 343u, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+    CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK && rec.kind == MM_KIND_LOSS);
+    CHECK(mm_loss_decode(rec.payload, rec.len, rec.seq, &loss) == MM_OK);
+    CHECK(loss.kind == MM_LOSS_EVICTED && loss.first == 1u && loss.last == 60u);
+
+    free(batch_buf);
+    mm_journal_close(dest);
+    mm_buffered_close(bj);
+    mm_journal_close(j);
+    free(ring);
+    cleanup_test_dir(sd_dir);
+    cleanup_test_dir(ds_dir);
+    return 0;
+}
+
+static int run_pending_eviction_reboot_case(bool use_custom_meta)
+{
+    char sd_dir[128] = "/tmp/mm-buf-rb-sd-XXXXXX";
+    char ds_dir[128] = "/tmp/mm-buf-rb-ds-XXXXXX";
+    CHECK(mkdtemp(sd_dir) && mkdtemp(ds_dir));
+
+    const char *key = "sensor\x1f" "rb\x1f" "loc";
+    mm_journal_config cfg = {
+        .stream = {use_custom_meta ? 503u : 502u, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    kv_meta_state kvs = {0};
+    mm_meta_store meta = {kv_meta_get, kv_meta_set, kv_meta_erase, &kvs};
+    countdown_space cs = {.low_remaining = 0};
+    mm_multi_options mopt = {
+        .media = {
+            {.dir = sd_dir, .segment_bytes = 512, .min_free_percent = 25,
+             .expected = true, .free_space = countdown_free_space, .ctx = &cs},
+        },
+        .medium_count = 1,
+        .meta = use_custom_meta ? &meta : NULL,
+        .emit_gap_loss = true,
+    };
+
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &mopt) == MM_JOURNAL_OK);
+    uint8_t ring[4096];
+    mm_buffered_options bopt = {
+        .ring_buf = ring,
+        .ring_capacity = sizeof ring,
+        .high_water_percent = 90,
+    };
+    mm_buffered_journal *bj = NULL;
+    CHECK(mm_buffered_open(&bj, j, &bopt) == MM_JOURNAL_OK);
+
+    uint8_t payload[200];
+    bool need_flush = false;
+    for (uint64_t seg = 0; seg < 3u; seg++) {
+        for (uint64_t k = 0; k < 2u; k++) {
+            uint64_t n = seg * 2u + k + 1u;
+            memset(payload, (uint8_t)(0x20u + n), sizeof payload);
+            CHECK(mm_buffered_append(bj, MM_KIND_DATA, n * 100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+        }
+        CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    }
+
+    /* Retire segments 1..2 and 3..4 during flush, leaving pending eviction (1..4) un-emitted. */
+    for (uint64_t n = 7u; n <= 8u; n++) {
+        memset(payload, (uint8_t)(0x20u + n), sizeof payload);
+        CHECK(mm_buffered_append(bj, MM_KIND_DATA, n * 100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    }
+    cs.low_remaining = 2;
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 8u);
+
+    /* Simulate power loss before the producer runs again. */
+    mm_buffered_close(bj);
+    mm_journal_close(j);
+
+    /* Reopen after reboot; pending eviction (1..4) must survive and emit before the next record. */
+    CHECK(mm_journal_open_multi(&j, &cfg, &mopt) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_open(&bj, j, &bopt) == MM_JOURNAL_OK);
+
+    /* Also simulate power loss AFTER producer staged MM_LOSS_EVICTED in volatile ring
+     * without flushing: close before flush, then reopen and append again. */
+    memset(payload, 0xCC, sizeof payload);
+    CHECK(mm_buffered_append(bj, MM_KIND_DATA, 900u, 2, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 8u); /* still unflushed */
+    mm_buffered_close(bj);
+    mm_journal_close(j);
+
+    CHECK(mm_journal_open_multi(&j, &cfg, &mopt) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_open(&bj, j, &bopt) == MM_JOURNAL_OK);
+    memset(payload, 0xDD, sizeof payload);
+    CHECK(mm_buffered_append(bj, MM_KIND_DATA, 1000u, 3, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 10u);
+
+    mm_journal_config dcfg = cfg;
+    dcfg.mode = MM_JOURNAL_RECEIVER;
+    mm_journal *dest = NULL;
+    CHECK(mm_journal_open(&dest, ds_dir, &dcfg, true) == MM_JOURNAL_OK);
+
+    strict_drain_ctx sc = {dest, cfg.stream.origin, 0, 0, true};
+    uint8_t batch_buf[4096];
+    mm_send_result sr = {0};
+    CHECK(mm_send_window(j, 5460545, strict_drain_exchange, &sc, batch_buf, sizeof batch_buf, 16, &sr) == MM_JOURNAL_OK);
+    CHECK(sc.monotone_ok);
+    CHECK(sr.through == 10u && mm_journal_confirmed(j) == 10u && mm_journal_prefix(dest) == 10u);
+
+    uint8_t wire[300];
+    size_t used = 0;
+    mm_record rec;
+    size_t consumed = 0;
+    mm_loss loss;
+    CHECK(mm_journal_read(dest, 9u, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+    CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK && rec.kind == MM_KIND_LOSS && rec.seq == 9u);
+    CHECK(mm_loss_decode(rec.payload, rec.len, rec.seq, &loss) == MM_OK);
+    CHECK(loss.kind == MM_LOSS_EVICTED && loss.first == 1u && loss.last == 4u);
+
+    mm_journal_close(dest);
+    mm_buffered_close(bj);
+    mm_journal_close(j);
+    cleanup_test_dir(sd_dir);
+    cleanup_test_dir(ds_dir);
+    return 0;
+}
+
+static int test_buffered_pending_eviction_survives_reboot(void)
+{
+    if (run_pending_eviction_reboot_case(false) != 0) return 1;
+    if (run_pending_eviction_reboot_case(true) != 0) return 1;
+    return 0;
+}
+
 int main(void)
 {
     if (test_buffered_visibility_failover_and_lte_limit() != 0) return 1;
@@ -669,5 +1139,8 @@ int main(void)
     if (test_missed_loss_explicit_emit_overrides_emit_gap_loss_false() != 0) return 1;
     if (test_missed_loss_invalid_enum_rejected() != 0) return 1;
     if (test_missed_loss_over_volume_journal() != 0) return 1;
+    if (test_buffered_eviction_interleaving_strict_receiver() != 0) return 1;
+    if (test_buffered_inflight_multichunk_retire_and_coalesce() != 0) return 1;
+    if (test_buffered_pending_eviction_survives_reboot() != 0) return 1;
     return 0;
 }
