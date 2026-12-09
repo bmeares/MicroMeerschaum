@@ -44,6 +44,8 @@ if(UNIX)
         target_compile_options(test_${test} PRIVATE -Wall -Wextra -Wpedantic -Werror)
         add_test(NAME ${test} COMMAND test_${test})
     endforeach()
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_buffered PRIVATE Threads::Threads)
 
     add_executable(test_pipe tests/test_pipe.cpp)
     target_compile_features(test_pipe PRIVATE cxx_std_17)

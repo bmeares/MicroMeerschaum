@@ -22,7 +22,6 @@
 #define META_TMP  "mm_multi.meta.tmp"
 #define META_SIZE 44u
 #define LOSS_FRAME (MM_RECORD_HEADER_SIZE + MM_LOSS_SIZE)
-#define MM_MULTI_EVICT_CAP 8u
 
 _Static_assert(MULTI_SCAN_BUF_SIZE >= MM_SEGMENT_HEADER_MAX,
                "MULTI_SCAN_BUF_SIZE too small for segment header");
@@ -77,17 +76,6 @@ typedef struct {
     bool oldest_complete;
 } medium_state;
 
-typedef struct {
-    uint64_t first;
-    uint64_t last;
-} evict_range;
-
-typedef struct {
-    uint64_t seq;
-    uint64_t first;
-    uint64_t last;
-} evict_record;
-
 struct mm_multi {
     mm_journal_config config;
     char key[MM_KEY_MAX];
@@ -127,12 +115,17 @@ struct mm_multi {
 
     uint64_t skip_waiting_from;
     uint32_t skip_wait_count;
+    uint64_t last_skipped_from;
+    uint64_t last_skipped_to;
 
-    evict_record committed_evicts[MM_MULTI_EVICT_CAP];
-    size_t committed_evict_count;
-    evict_range pending_evicts[MM_MULTI_EVICT_CAP];
-    size_t pending_evict_count;
+    uint64_t last_evict_seq;
+    uint64_t last_evict_first;
+    uint64_t last_evict_last;
+    uint64_t pending_evict_last; /* Unbuffered retire-time only. */
 
+    /* Buffered owner: one volatile request slot populated only by probe_next(). */
+    uint64_t buffered_evict_first;
+    uint64_t buffered_evict_last;
     mm_multi **buffered_owner_slot;
     _Atomic uint64_t pending_evict_gen;
     _Atomic uint64_t pending_evict_pub_first;
@@ -320,10 +313,10 @@ static bool meta_erase(mm_multi *m, const char *key)
     return had;
 }
 
-static void publish_pending_eviction(mm_multi *m)
+static void publish_buffered_evict_req(mm_multi *m, uint64_t first, uint64_t last)
 {
-    uint64_t first = m->pending_evict_count > 0u ? m->pending_evicts[0].first : 0u;
-    uint64_t last = m->pending_evict_count > 0u ? m->pending_evicts[0].last : 0u;
+    m->buffered_evict_first = first;
+    m->buffered_evict_last = last;
     uint64_t g = atomic_load_explicit(&m->pending_evict_gen, memory_order_relaxed);
     atomic_store_explicit(&m->pending_evict_gen, g + 1u, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
@@ -332,168 +325,33 @@ static void publish_pending_eviction(mm_multi *m)
     atomic_store_explicit(&m->pending_evict_gen, g + 2u, memory_order_release);
 }
 
-static void remember_committed_eviction(mm_multi *m, uint64_t seq, uint64_t first, uint64_t last)
+static void clear_buffered_evict_req(mm_multi *m)
 {
-    if (!seq || !first || last < first || last <= m->confirmed) return;
-    size_t out = 0u;
-    for (size_t i = 0u; i < m->committed_evict_count; i++) {
-        evict_record e = m->committed_evicts[i];
-        if (e.last <= m->confirmed) continue;
-        if (first <= e.first && e.last <= last && seq >= e.seq) continue;
-        if (e.seq == seq && e.first == first && e.last == last) continue;
-        m->committed_evicts[out++] = e;
-    }
-    m->committed_evict_count = out;
-    if (m->committed_evict_count == MM_MULTI_EVICT_CAP) {
-        memmove(m->committed_evicts, m->committed_evicts + 1u,
-                (MM_MULTI_EVICT_CAP - 1u) * sizeof(m->committed_evicts[0]));
-        m->committed_evict_count--;
-    }
-    m->committed_evicts[m->committed_evict_count++] = (evict_record){seq, first, last};
+    if (m->buffered_evict_first == 0u && m->buffered_evict_last == 0u) return;
+    publish_buffered_evict_req(m, 0u, 0u);
 }
 
-static bool find_committed_eviction(const mm_multi *m, uint64_t gap_first, uint64_t *seq_out)
+static void account_skipped_gap(mm_multi *m, uint64_t from, uint64_t lowest)
 {
-    uint64_t best_seq = 0u;
-    for (size_t i = 0u; i < m->committed_evict_count; i++) {
-        evict_record e = m->committed_evicts[i];
-        if (e.first <= gap_first && gap_first <= e.last && e.seq > best_seq)
-            best_seq = e.seq;
+    if (lowest <= from) return;
+    uint64_t to = lowest - 1u;
+    if (m->last_skipped_from != 0u &&
+        m->last_skipped_from <= from && to <= m->last_skipped_to) {
+        return;
     }
-    if (!best_seq) return false;
-    if (seq_out) *seq_out = best_seq;
-    return true;
-}
-
-static bool committed_eviction_covers_range(const mm_multi *m, uint64_t first, uint64_t last)
-{
-    for (size_t i = 0u; i < m->committed_evict_count; i++) {
-        evict_record e = m->committed_evicts[i];
-        if (e.first <= first && last <= e.last) return true;
+    if (m->last_skipped_from != 0u &&
+        from <= m->last_skipped_to && m->last_skipped_from <= to) {
+        uint64_t lo = from > m->last_skipped_from ? from : m->last_skipped_from;
+        uint64_t hi = to < m->last_skipped_to ? to : m->last_skipped_to;
+        uint64_t overlap = hi >= lo ? (hi - lo + 1u) : 0u;
+        m->skipped_seqs += (lowest - from) - overlap;
+        if (from < m->last_skipped_from) m->last_skipped_from = from;
+        if (to > m->last_skipped_to) m->last_skipped_to = to;
+        return;
     }
-    return false;
-}
-
-static void invalidate_committed_evictions_in(mm_multi *m, uint64_t first, uint64_t last)
-{
-    size_t out = 0u;
-    for (size_t i = 0u; i < m->committed_evict_count; i++) {
-        evict_record e = m->committed_evicts[i];
-        if (first <= e.seq && e.seq <= last) continue;
-        m->committed_evicts[out++] = e;
-    }
-    m->committed_evict_count = out;
-}
-
-/* Record a pending eviction range, merging ONLY overlapping or adjacent ranges so
- * retained unconfirmed records on another medium are never merged across. */
-static bool add_pending_eviction(mm_multi *m, uint64_t first, uint64_t last)
-{
-    if (!m->emit_gap_loss) return false;
-    if (first <= m->confirmed) first = m->confirmed + 1u;
-    if (!first || last < first) return false;
-    invalidate_committed_evictions_in(m, first, last);
-
-    uint64_t old_head_first = m->pending_evict_count > 0u ? m->pending_evicts[0].first : 0u;
-    uint64_t old_head_last = m->pending_evict_count > 0u ? m->pending_evicts[0].last : 0u;
-
-    size_t pos = 0u;
-    while (pos < m->pending_evict_count &&
-           m->pending_evicts[pos].last < UINT64_MAX &&
-           m->pending_evicts[pos].last + 1u < first) {
-        pos++;
-    }
-
-    size_t merge_end = pos;
-    uint64_t mf = first;
-    uint64_t ml = last;
-    while (merge_end < m->pending_evict_count &&
-           (ml == UINT64_MAX || m->pending_evicts[merge_end].first <= ml + 1u)) {
-        if (m->pending_evicts[merge_end].first < mf) mf = m->pending_evicts[merge_end].first;
-        if (m->pending_evicts[merge_end].last > ml) ml = m->pending_evicts[merge_end].last;
-        merge_end++;
-    }
-
-    if (merge_end == pos + 1u &&
-        m->pending_evicts[pos].first == mf &&
-        m->pending_evicts[pos].last == ml) {
-        return false;
-    }
-
-    if (merge_end > pos) {
-        m->pending_evicts[pos] = (evict_range){mf, ml};
-        size_t removed = merge_end - pos - 1u;
-        if (removed > 0u) {
-            memmove(m->pending_evicts + pos + 1u, m->pending_evicts + merge_end,
-                    (m->pending_evict_count - merge_end) * sizeof(m->pending_evicts[0]));
-            m->pending_evict_count -= removed;
-        }
-    } else if (m->pending_evict_count < MM_MULTI_EVICT_CAP) {
-        if (pos < m->pending_evict_count) {
-            memmove(m->pending_evicts + pos + 1u, m->pending_evicts + pos,
-                    (m->pending_evict_count - pos) * sizeof(m->pending_evicts[0]));
-        }
-        m->pending_evicts[pos] = (evict_range){mf, ml};
-        m->pending_evict_count++;
-    } else if (pos < MM_MULTI_EVICT_CAP) {
-        /* Queue full: keep lowest-seq ranges; probe_next re-derives higher gaps later. */
-        memmove(m->pending_evicts + pos + 1u, m->pending_evicts + pos,
-                (MM_MULTI_EVICT_CAP - 1u - pos) * sizeof(m->pending_evicts[0]));
-        m->pending_evicts[pos] = (evict_range){mf, ml};
-    } else {
-        return false;
-    }
-
-    if (m->pending_evicts[0].first != old_head_first ||
-        m->pending_evicts[0].last != old_head_last) {
-        publish_pending_eviction(m);
-    }
-    return true;
-}
-
-static void clear_covered_pending_evictions(mm_multi *m, uint64_t ev_first, uint64_t ev_last)
-{
-    if (m->pending_evict_count == 0u) return;
-    uint64_t old_head_first = m->pending_evicts[0].first;
-    uint64_t old_head_last = m->pending_evicts[0].last;
-    size_t out = 0u;
-    for (size_t i = 0u; i < m->pending_evict_count; i++) {
-        evict_range e = m->pending_evicts[i];
-        if (ev_first <= e.first && e.last <= ev_last) continue;
-        m->pending_evicts[out++] = e;
-    }
-    if (out == m->pending_evict_count) return;
-    m->pending_evict_count = out;
-    uint64_t new_head_first = out > 0u ? m->pending_evicts[0].first : 0u;
-    uint64_t new_head_last = out > 0u ? m->pending_evicts[0].last : 0u;
-    if (new_head_first != old_head_first || new_head_last != old_head_last)
-        publish_pending_eviction(m);
-}
-
-static void trim_pending_evictions_confirmed(mm_multi *m)
-{
-    size_t cout = 0u;
-    for (size_t i = 0u; i < m->committed_evict_count; i++) {
-        if (m->committed_evicts[i].last <= m->confirmed) continue;
-        m->committed_evicts[cout++] = m->committed_evicts[i];
-    }
-    m->committed_evict_count = cout;
-
-    if (m->pending_evict_count == 0u) return;
-    uint64_t old_head_first = m->pending_evicts[0].first;
-    uint64_t old_head_last = m->pending_evicts[0].last;
-    size_t out = 0u;
-    for (size_t i = 0u; i < m->pending_evict_count; i++) {
-        evict_range e = m->pending_evicts[i];
-        if (e.last <= m->confirmed) continue;
-        if (e.first <= m->confirmed) e.first = m->confirmed + 1u;
-        m->pending_evicts[out++] = e;
-    }
-    m->pending_evict_count = out;
-    uint64_t new_head_first = out > 0u ? m->pending_evicts[0].first : 0u;
-    uint64_t new_head_last = out > 0u ? m->pending_evicts[0].last : 0u;
-    if (new_head_first != old_head_first || new_head_last != old_head_last)
-        publish_pending_eviction(m);
+    m->skipped_seqs += (lowest - from);
+    m->last_skipped_from = from;
+    m->last_skipped_to = to;
 }
 
 /* Streaming segment scanner: validates header and every record CRC using
@@ -512,7 +370,7 @@ typedef struct {
 } stream_scan;
 
 static bool scan_segment_file(mm_multi *m, const char *path, const char *expect_key,
-                              size_t expect_key_len, stream_scan *out, bool record_evictions)
+                              size_t expect_key_len, stream_scan *out)
 {
     *out = (stream_scan){0};
     FILE *f = fopen(path, "rb");
@@ -598,8 +456,6 @@ static bool scan_segment_file(mm_multi *m, const char *path, const char *expect_
                 out->evict_seq = seq;
                 out->evict_first = loss.first;
                 out->evict_last = loss.last;
-                if (record_evictions)
-                    remember_committed_eviction(m, seq, loss.first, loss.last);
             }
         }
         out->records++;
@@ -748,23 +604,9 @@ static void retire_oldest(mm_multi *m)
         med->segment_count--;
         m->retired_segments++;
         forget_cursors(m);
-        if (retired_last > m->confirmed) {
-            uint64_t ev_first = m->confirmed + 1u;
-            if (oldest > ev_first) {
-                for (size_t j = 0; j < m->medium_count; j++) {
-                    if (j == m->active) continue;
-                    const medium_state *other = &m->media[j];
-                    bool readable = (j != 0u) || (other->oldest_seqs[0] <= m->primary_through);
-                    if (other->mounted && other->segment_count > 0u &&
-                        other->oldest_count > 0u && readable &&
-                        other->oldest_seqs[0] < oldest) {
-                        ev_first = oldest;
-                        break;
-                    }
-                }
-            }
-            (void)add_pending_eviction(m, ev_first, retired_last);
-        }
+        if (!m->buffered_owner_slot &&
+            retired_last > m->confirmed && retired_last > m->pending_evict_last)
+            m->pending_evict_last = retired_last;
     }
 }
 
@@ -908,22 +750,24 @@ static mm_journal_status emit_eviction_record(mm_multi *m, uint64_t evict_first,
         return MM_JOURNAL_INVALID;
     mm_journal_status st = write_run_internal(m, frame, sizeof frame, seq, seq, m->boot);
     if (st != MM_JOURNAL_OK) return st;
-    remember_committed_eviction(m, seq, evict_first, evict_last);
-    clear_covered_pending_evictions(m, evict_first, evict_last);
+    m->last_evict_seq = seq;
+    m->last_evict_first = evict_first;
+    m->last_evict_last = evict_last;
     if (seq_out) *seq_out = seq;
     return MM_JOURNAL_OK;
 }
 
 static void maybe_flush_pending_eviction(mm_multi *m)
 {
-    if (m->buffered_owner_slot || !m->emit_gap_loss) return;
-    trim_pending_evictions_confirmed(m);
-    while (m->pending_evict_count > 0u) {
-        uint64_t first = m->pending_evicts[0].first;
-        uint64_t last = m->pending_evicts[0].last;
-        if (emit_eviction_record(m, first, last, NULL) != MM_JOURNAL_OK)
-            break;
+    if (m->buffered_owner_slot || !m->emit_gap_loss || m->pending_evict_last == 0u) return;
+    if (m->pending_evict_last <= m->confirmed) {
+        m->pending_evict_last = 0u;
+        return;
     }
+    uint64_t first = m->confirmed + 1u;
+    uint64_t last = m->pending_evict_last;
+    if (emit_eviction_record(m, first, last, NULL) == MM_JOURNAL_OK)
+        m->pending_evict_last = 0u;
 }
 
 static void scan_committed_evictions(mm_multi *m, const uint8_t *records, size_t len)
@@ -939,8 +783,14 @@ static void scan_committed_evictions(mm_multi *m, const uint8_t *records, size_t
             mm_loss loss;
             if (mm_loss_decode(rh + MM_RECORD_HEADER_SIZE, plen, seq, &loss) == MM_OK &&
                 loss.kind == MM_LOSS_EVICTED) {
-                remember_committed_eviction(m, seq, loss.first, loss.last);
-                clear_covered_pending_evictions(m, loss.first, loss.last);
+                m->last_evict_seq = seq;
+                m->last_evict_first = loss.first;
+                m->last_evict_last = loss.last;
+                if (m->buffered_evict_first != 0u &&
+                    loss.first <= m->buffered_evict_first &&
+                    m->buffered_evict_last <= loss.last) {
+                    clear_buffered_evict_req(m);
+                }
             }
         }
         off += total;
@@ -1564,6 +1414,23 @@ void mm_multi_reader_close(mm_multi *m, mm_journal_reader *r)
     memcpy(r, &impl, sizeof impl);
 }
 
+static bool seq_is_readable(mm_multi *m, uint64_t seq)
+{
+    if (!seq || seq > m->high) return false;
+    bool missing = false;
+    for (size_t k = 0; k < m->medium_count; k++) {
+        size_t idx = (m->last_read_medium + k) % m->medium_count;
+        if (!medium_readable_for(m, idx, seq, &missing)) continue;
+        medium_state *med = &m->media[idx];
+        uint64_t found = 0;
+        bool io_err = false;
+        mm_journal_status st = medium_seek(m, med, seq, true, NULL, 0, NULL,
+                                           &found, NULL, &io_err, NULL, NULL, 0u);
+        if (st == MM_JOURNAL_OK && found == seq) return true;
+    }
+    return false;
+}
+
 static mm_journal_status probe_next(mm_multi *m, uint64_t from, uint64_t *seq_out, bool allow_evict_emit)
 {
     if (!m || !from || !seq_out) return MM_JOURNAL_INVALID;
@@ -1589,6 +1456,10 @@ static mm_journal_status probe_next(mm_multi *m, uint64_t from, uint64_t *seq_ou
         if (st == MM_JOURNAL_OK && found == from) {
             m->last_read_medium = idx;
             m->skip_wait_count = 0;
+            if (m->buffered_evict_first != 0u &&
+                m->buffered_evict_first <= from && from <= m->buffered_evict_last) {
+                clear_buffered_evict_req(m);
+            }
             *seq_out = from;
             return MM_JOURNAL_OK;
         }
@@ -1606,33 +1477,31 @@ static mm_journal_status probe_next(mm_multi *m, uint64_t from, uint64_t *seq_ou
     m->skip_wait_count = 0;
 
     if (allow_evict_emit && m->emit_gap_loss) {
-        uint64_t gap_first = from <= m->confirmed ? m->confirmed + 1u : from;
-        uint64_t gap_last = lowest - 1u;
-        if (gap_first > gap_last) {
-            m->skipped_seqs += (lowest - from);
-            *seq_out = lowest;
-            return MM_JOURNAL_OK;
-        }
-        uint64_t cov_seq = 0u;
-        if (find_committed_eviction(m, gap_first, &cov_seq)) {
-            m->skipped_seqs += (lowest - from);
-            *seq_out = cov_seq;
-            return MM_JOURNAL_OK;
+        if (m->last_evict_seq && m->last_evict_first <= from && from <= m->last_evict_last) {
+            if (seq_is_readable(m, m->last_evict_seq)) {
+                account_skipped_gap(m, from, lowest);
+                *seq_out = m->last_evict_seq;
+                return MM_JOURNAL_OK;
+            }
+            /* Cached marker was ejected or reclaimed: drop it and fall through. */
+            m->last_evict_seq = 0u;
+            m->last_evict_first = 0u;
+            m->last_evict_last = 0u;
         }
         if (m->buffered_owner_slot) {
-            (void)add_pending_eviction(m, gap_first, gap_last);
+            publish_buffered_evict_req(m, from, lowest - 1u);
             return MM_JOURNAL_BUSY;
         }
-        m->skipped_seqs += (lowest - from);
+        account_skipped_gap(m, from, lowest);
         uint64_t ev_seq = 0;
-        if (emit_eviction_record(m, gap_first, gap_last, &ev_seq) == MM_JOURNAL_OK) {
+        if (emit_eviction_record(m, from, lowest - 1u, &ev_seq) == MM_JOURNAL_OK) {
             *seq_out = ev_seq;
             return MM_JOURNAL_OK;
         }
         *seq_out = lowest;
         return MM_JOURNAL_OK;
     }
-    m->skipped_seqs += (lowest - from);
+    account_skipped_gap(m, from, lowest);
     *seq_out = lowest;
     return MM_JOURNAL_OK;
 }
@@ -1659,7 +1528,6 @@ mm_journal_status mm_multi_confirm(mm_multi *m, const mm_receipt *receipt)
     if (through <= m->confirmed) return MM_JOURNAL_OK;
     if (!meta_set(m, "acked", through)) return MM_JOURNAL_IO;
     m->confirmed = through;
-    trim_pending_evictions_confirmed(m);
     return MM_JOURNAL_OK;
 }
 
@@ -1676,7 +1544,6 @@ mm_journal_status mm_multi_confirm_custody(mm_multi *m, uint64_t authenticated_c
     if (through <= m->confirmed) return MM_JOURNAL_OK;
     if (!meta_set(m, "acked", through)) return MM_JOURNAL_IO;
     m->confirmed = through;
-    trim_pending_evictions_confirmed(m);
     return MM_JOURNAL_OK;
 }
 
@@ -1727,7 +1594,7 @@ mm_journal_status mm_multi_reclaim(mm_multi *m)
                 char path[MULTI_PATH_MAX];
                 stream_scan sc;
                 if (format_seg_path(path, med->dir, boundary) &&
-                    scan_segment_file(m, path, m->key, m->config.stream.key_len, &sc, false) &&
+                    scan_segment_file(m, path, m->key, m->config.stream.key_len, &sc) &&
                     sc.records > 0u && sc.last_seq <= m->confirmed &&
                     remove(path) == 0) {
                     removed_any = true;
@@ -1797,6 +1664,11 @@ mm_mount_result mm_multi_mount_primary(mm_multi *m, const char *dir, uint64_t ca
     scan_medium_index(m, &m->media[0]);
     m->primary_ejected = false;
     forget_cursors(m);
+    /* Remounting primary can restore previously absent seqs: invalidate any
+     * buffered eviction request so idle flush never declares readable seqs lost. */
+    clear_buffered_evict_req(m);
+    m->last_skipped_from = 0u;
+    m->last_skipped_to = 0u;
 
     uint64_t bad = meta_get(m, "sd_bad", 0u);
     if (bad && card_id && card_id != bad) {
@@ -1895,6 +1767,8 @@ bool mm_multi_emit_gap_loss(const mm_multi *m) { return m->emit_gap_loss; }
 bool mm_multi_claim_buffered(mm_multi *m, mm_multi **owner_slot)
 {
     if (!m || !owner_slot || m->buffered_owner_slot) return false;
+    m->pending_evict_last = 0u;
+    clear_buffered_evict_req(m);
     m->buffered_owner_slot = owner_slot;
     *owner_slot = m;
     return true;
@@ -1903,6 +1777,7 @@ bool mm_multi_claim_buffered(mm_multi *m, mm_multi **owner_slot)
 void mm_multi_release_buffered(mm_multi *m)
 {
     if (!m) return;
+    clear_buffered_evict_req(m);
     if (m->buffered_owner_slot) {
         *m->buffered_owner_slot = NULL;
         m->buffered_owner_slot = NULL;
@@ -1929,37 +1804,12 @@ bool mm_multi_peek_pending_eviction(const mm_multi *m, uint64_t last_seen_gen,
 
 bool mm_multi_get_pending_eviction(const mm_multi *m, uint64_t *first_out, uint64_t *last_out)
 {
-    if (!m || !first_out || !last_out || m->pending_evict_count == 0u) return false;
-    *first_out = m->pending_evicts[0].first;
-    *last_out = m->pending_evicts[0].last;
-    return *first_out != 0u && *last_out >= *first_out;
-}
-
-static void scan_older_segments_for_eviction(mm_multi *m, uint64_t gap_first, uint64_t gap_last)
-{
-    for (size_t i = 0u; i < m->medium_count; i++) {
-        const medium_state *med = &m->media[i];
-        if (!med->mounted || !med->dir) continue;
-        DIR *d = opendir(med->dir);
-        if (!d) continue;
-        struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
-            multi_yield(m, 1u, 0u);
-            uint64_t seq = 0u;
-            if (!parse_seg_name(e->d_name, &seq)) continue;
-            if (seq == med->newest_seq) continue;
-            if (i == 0u && seq > m->primary_through) continue;
-            char path[MULTI_PATH_MAX];
-            if (!format_seg_path(path, med->dir, seq)) continue;
-            stream_scan sc;
-            (void)scan_segment_file(m, path, m->key, m->config.stream.key_len, &sc, true);
-            if (committed_eviction_covers_range(m, gap_first, gap_last)) {
-                closedir(d);
-                return;
-            }
-        }
-        closedir(d);
-    }
+    if (!m || !first_out || !last_out) return false;
+    if (m->buffered_evict_first == 0u || m->buffered_evict_last < m->buffered_evict_first)
+        return false;
+    *first_out = m->buffered_evict_first;
+    *last_out = m->buffered_evict_last;
+    return true;
 }
 
 mm_journal_status mm_multi_open(mm_multi **out, const mm_journal_config *config,
@@ -2058,11 +1908,16 @@ mm_journal_status mm_multi_open(mm_multi **out, const mm_journal_config *config,
         char path[MULTI_PATH_MAX];
         if (!format_seg_path(path, m->media[i].dir, newest)) continue;
         stream_scan sc;
-        if (!scan_segment_file(m, path, m->key, m->config.stream.key_len, &sc, true)) continue;
+        if (!scan_segment_file(m, path, m->key, m->config.stream.key_len, &sc)) continue;
         uint64_t cand_next = sc.records > 0 ? sc.last_seq + 1u : sc.first_seq;
         if (cand_next > m->next_seq) m->next_seq = cand_next;
         if (sc.records > 0 && sc.last_seq > m->high) m->high = sc.last_seq;
         if (sc.max_boot > max_boot) max_boot = sc.max_boot;
+        if (sc.evict_seq > m->last_evict_seq) {
+            m->last_evict_seq = sc.evict_seq;
+            m->last_evict_first = sc.evict_first;
+            m->last_evict_last = sc.evict_last;
+        }
         if (i == m->active) {
             if (sc.frontier < sc.file_size) {
                 if (truncate(path, (off_t)sc.frontier) == 0)
@@ -2087,29 +1942,6 @@ mm_journal_status mm_multi_open(mm_multi **out, const mm_journal_config *config,
     m->boot = max_boot + 1u;
     meta_set(m, "boot", m->boot);
     meta_set(m, "floor", m->next_seq);
-
-    /* Re-derive any uncovered prefix gap from the scanned segment indices without
-     * persisting extra metadata keys; scan older segments before queuing so a
-     * committed MM_LOSS_EVICTED in a non-newest segment is never duplicated. */
-    bool missing_expected = (m->medium_count > 0u && m->media[0].expected && !m->media[0].mounted);
-    if (m->emit_gap_loss && !missing_expected) {
-        uint64_t min_oldest = 0u;
-        for (size_t i = 0u; i < m->medium_count; i++) {
-            const medium_state *med = &m->media[i];
-            if (!med->mounted || med->oldest_count == 0u) continue;
-            uint64_t o = med->oldest_seqs[0];
-            if (i == 0u && o > m->primary_through) continue;
-            if (min_oldest == 0u || o < min_oldest) min_oldest = o;
-        }
-        if (min_oldest > 0u && min_oldest > m->confirmed + 1u) {
-            uint64_t gap_first = m->confirmed + 1u;
-            uint64_t gap_last = min_oldest - 1u;
-            if (!committed_eviction_covers_range(m, gap_first, gap_last))
-                scan_older_segments_for_eviction(m, gap_first, gap_last);
-            if (!committed_eviction_covers_range(m, gap_first, gap_last))
-                (void)add_pending_eviction(m, gap_first, gap_last);
-        }
-    }
 
     *out = m;
     return MM_JOURNAL_OK;
