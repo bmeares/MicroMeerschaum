@@ -819,6 +819,7 @@ static mm_journal_status seek_record_stream(mm_multi *m, FILE *f, long *file_pos
                 } else {
                     *file_pos = rec_start + (long)got_rh;
                 }
+                multi_yield(m, 0u, got_rh);
                 cursor_set(cur, seg_first, next_seg_first, rec_start > 0 ? rec_start : pos, passed);
                 return MM_JOURNAL_NOT_FOUND;
             }
@@ -857,6 +858,7 @@ static mm_journal_status seek_record_stream(mm_multi *m, FILE *f, long *file_pos
                         } else {
                             *file_pos += (long)got_p;
                         }
+                        multi_yield(m, 0u, got_p);
                         return MM_JOURNAL_NOT_FOUND;
                     }
                     *file_pos += (long)chunk;
@@ -1038,6 +1040,7 @@ static mm_journal_status seek_record_stream(mm_multi *m, FILE *f, long *file_pos
                     } else {
                         *file_pos += (long)got_rem;
                     }
+                    multi_yield(m, 0u, got_rem);
                     return MM_JOURNAL_NOT_FOUND;
                 }
                 *file_pos += (long)chunk;
