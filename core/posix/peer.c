@@ -21,6 +21,7 @@ mm_journal_status mm_peer_batch(mm_journal *origin, uint64_t after, uint32_t max
         uint64_t start;
         mm_journal_status st = mm_journal_delivery_start(origin, after + 1, &start);
         if (st != MM_JOURNAL_OK) return st;
+        if (start > high) high = mm_journal_high(origin);
         after = start - 1;
         if (relay) {
             /* Split batches at an observed path boundary. A route-only retry
