@@ -1669,6 +1669,8 @@ mm_mount_result mm_multi_mount_primary(mm_multi *m, const char *dir, uint64_t ca
     /* Remounting primary can restore previously absent seqs: invalidate any
      * buffered eviction request so idle flush never declares readable seqs lost. */
     clear_buffered_evict_req(m);
+    m->skip_waiting_from = 0u;
+    m->skip_wait_count = 0u;
     m->last_skipped_from = 0u;
     m->last_skipped_to = 0u;
 
