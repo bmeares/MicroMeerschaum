@@ -40,6 +40,7 @@ struct mm_buffered_journal {
     uint64_t reserved_evict_seq;
     uint64_t reserved_evict_first;
     uint64_t reserved_evict_last;
+    uint64_t last_narrowed_seq;
     uint32_t default_boot;
 
     _Atomic uint64_t pending_drops;
@@ -316,40 +317,8 @@ static mm_journal_status commit_eviction_at_seq(mm_buffered_journal *bj, mm_mult
     return MM_JOURNAL_OK;
 }
 
-static bool try_cancel_reserved_eviction(mm_buffered_journal *bj)
-{
-    uint64_t cand = bj->reserved_evict_seq;
-    if (!cand) return true;
-    if (atomic_load_explicit(&bj->producer_active, memory_order_seq_cst) != 0u)
-        return false;
-    size_t tail = atomic_load_explicit(&bj->tail, memory_order_relaxed);
-    if (atomic_load_explicit(&bj->head, memory_order_acquire) != tail)
-        return false;
-    if (atomic_load_explicit(&bj->producer_next_pub, memory_order_acquire) != cand)
-        return false;
-
-    uint64_t expected = cand + 1u;
-    if (!atomic_compare_exchange_strong_explicit(&bj->floor_wanted, &expected, cand,
-                                                 memory_order_seq_cst,
-                                                 memory_order_seq_cst)) {
-        return false;
-    }
-    if (atomic_load_explicit(&bj->producer_active, memory_order_seq_cst) != 0u ||
-        atomic_load_explicit(&bj->head, memory_order_acquire) != tail ||
-        atomic_load_explicit(&bj->producer_next_pub, memory_order_acquire) != cand) {
-        uint64_t cur = atomic_load_explicit(&bj->floor_wanted, memory_order_seq_cst);
-        while (cand + 1u > cur &&
-               !atomic_compare_exchange_weak_explicit(&bj->floor_wanted, &cur, cand + 1u,
-                                                      memory_order_seq_cst,
-                                                      memory_order_seq_cst)) {
-        }
-        return false;
-    }
-    bj->reserved_evict_seq = 0u;
-    return true;
-}
-
-static void narrow_staged_evictions(mm_multi *m, uint8_t *buf, size_t len)
+static void narrow_staged_evictions(mm_buffered_journal *bj, mm_multi *m, size_t tail,
+                                    uint8_t *buf, size_t len)
 {
     size_t off = 0u;
     while (off + MM_RECORD_HEADER_SIZE <= len) {
@@ -359,22 +328,28 @@ static void narrow_staged_evictions(mm_multi *m, uint8_t *buf, size_t len)
         if (total > len - off) break;
         if (rh[3] == MM_KIND_LOSS && plen == MM_LOSS_SIZE) {
             uint64_t seq = mm_get64(rh + 8);
-            uint64_t mono_us = mm_get64(rh + 16);
-            uint32_t boot = mm_get32(rh + 24);
-            mm_loss loss;
-            if (mm_loss_decode(rh + MM_RECORD_HEADER_SIZE, plen, seq, &loss) == MM_OK &&
-                loss.kind == MM_LOSS_EVICTED) {
-                uint64_t nf = loss.first, nl = loss.last;
-                if (mm_multi_narrow_eviction(m, &nf, &nl) &&
-                    (nf != loss.first || nl != loss.last)) {
-                    mm_loss narrowed = {MM_LOSS_EVICTED, nf, nl};
-                    uint8_t lp[MM_LOSS_SIZE];
-                    uint8_t nh[MM_RECORD_HEADER_SIZE];
-                    if (mm_loss_encode(lp, &narrowed, seq) == MM_OK &&
-                        mm_record_header(nh, MM_KIND_LOSS, seq, mono_us, boot,
-                                         lp, MM_LOSS_SIZE) == MM_OK) {
-                        memcpy(rh, nh, MM_RECORD_HEADER_SIZE);
-                        memcpy(rh + MM_RECORD_HEADER_SIZE, lp, MM_LOSS_SIZE);
+            if (seq > bj->last_narrowed_seq) {
+                bj->last_narrowed_seq = seq;
+                uint64_t mono_us = mm_get64(rh + 16);
+                uint32_t boot = mm_get32(rh + 24);
+                mm_loss loss;
+                if (mm_loss_decode(rh + MM_RECORD_HEADER_SIZE, plen, seq, &loss) == MM_OK &&
+                    loss.kind == MM_LOSS_EVICTED) {
+                    uint64_t nf = loss.first, nl = loss.last;
+                    if (mm_multi_narrow_eviction(m, &nf, &nl) &&
+                        (nf != loss.first || nl != loss.last)) {
+                        mm_loss narrowed = {MM_LOSS_EVICTED, nf, nl};
+                        uint8_t lp[MM_LOSS_SIZE];
+                        uint8_t nh[MM_RECORD_HEADER_SIZE];
+                        if (mm_loss_encode(lp, &narrowed, seq) == MM_OK &&
+                            mm_record_header(nh, MM_KIND_LOSS, seq, mono_us, boot,
+                                             lp, MM_LOSS_SIZE) == MM_OK) {
+                            memcpy(rh, nh, MM_RECORD_HEADER_SIZE);
+                            memcpy(rh + MM_RECORD_HEADER_SIZE, lp, MM_LOSS_SIZE);
+                            /* Write narrowed frame back into the consumer-owned ring slot so
+                             * any retry commits byte-identical bytes without re-narrowing. */
+                            ring_write_at(bj->buf, bj->cap, (tail + off) % bj->cap, rh, total);
+                        }
                     }
                 }
             }
@@ -391,15 +366,10 @@ static mm_journal_status commit_reserved_eviction(mm_buffered_journal *bj, mm_mu
         bj->reserved_evict_seq = 0u;
         return MM_JOURNAL_OK;
     }
-    uint64_t ev_first = bj->reserved_evict_first;
-    uint64_t ev_last = bj->reserved_evict_last;
-    if (mm_multi_narrow_eviction(m, &ev_first, &ev_last)) {
-        bj->reserved_evict_first = ev_first;
-        bj->reserved_evict_last = ev_last;
-    } else if (try_cancel_reserved_eviction(bj)) {
-        return MM_JOURNAL_OK;
-    }
-    mm_journal_status st = commit_eviction_at_seq(bj, m, seq, ev_first, ev_last);
+    /* Reserved range is fixed once at reservation time; every retry is byte-identical. */
+    mm_journal_status st = commit_eviction_at_seq(bj, m, seq,
+                                                  bj->reserved_evict_first,
+                                                  bj->reserved_evict_last);
     if (st == MM_JOURNAL_OK) bj->reserved_evict_seq = 0u;
     return st;
 }
@@ -509,7 +479,7 @@ mm_journal_status mm_buffered_flush(mm_buffered_journal *bj)
             mm_journal_status st = ensure_scratch(bj, run_bytes);
             if (st != MM_JOURNAL_OK) return st;
             ring_read_at(bj->buf, bj->cap, tail, bj->scratch, run_bytes);
-            narrow_staged_evictions(m, bj->scratch, run_bytes);
+            narrow_staged_evictions(bj, m, tail, bj->scratch, run_bytes);
 
             size_t active_before = mm_multi_active_medium(m);
             st = mm_multi_append_encoded(m, bj->scratch, run_bytes, first_seq, last_seq, first_boot);

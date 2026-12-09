@@ -710,13 +710,7 @@ static mm_journal_status write_run_internal(mm_multi *m, const uint8_t *records,
         fflush(m->seg_file) != 0 ||
         sync_fd(m, fileno(m->seg_file)) < 0) {
         uint64_t failed_first = m->seg_first;
-        if (!newly_opened) {
-            if (ftruncate(fileno(m->seg_file), (off_t)m->seg_size) != 0) {
-                /* Best-effort rollback of uncommitted tail bytes. */
-            }
-        }
         close_open_segment(m);
-        forget_cursors(m);
         if (newly_opened) {
             char path[MULTI_PATH_MAX];
             if (med->dir && format_seg_path(path, med->dir, failed_first) &&
@@ -1817,14 +1811,84 @@ bool mm_multi_get_pending_eviction(const mm_multi *m, uint64_t *first_out, uint6
     return true;
 }
 
+static uint64_t find_seg_before_for_narrow(mm_multi *m, const medium_state *med, uint64_t target)
+{
+    if (!med->mounted || !med->dir || med->segment_count == 0u) return 0u;
+    if (med->oldest_count > 0u && target < med->oldest_seqs[0]) return 0u;
+    if (med->newest_seq != 0u && target >= med->newest_seq) return med->newest_seq;
+    if (med->oldest_complete ||
+        (med->oldest_count > 0u && target < med->oldest_seqs[med->oldest_count - 1u])) {
+        uint64_t best = 0u;
+        for (size_t i = 0u; i < med->oldest_count; i++) {
+            if (med->oldest_seqs[i] <= target) best = med->oldest_seqs[i];
+            else break;
+        }
+        return best;
+    }
+    uint64_t before = 0u, after = 0u;
+    if (!find_around(m, med->dir, target, &before, &after)) return 0u;
+    return before;
+}
+
+static bool find_readable_span_at(mm_multi *m, uint64_t target,
+                                  uint64_t cached_seg[MM_MULTI_MAX_MEDIA],
+                                  uint64_t cached_first[MM_MULTI_MAX_MEDIA],
+                                  uint64_t cached_last[MM_MULTI_MAX_MEDIA],
+                                  uint64_t *span_first_out, uint64_t *span_last_out)
+{
+    for (size_t idx = 0u; idx < m->medium_count; idx++) {
+        bool missing = false;
+        if (!medium_readable_for(m, idx, target, &missing)) continue;
+        const medium_state *med = &m->media[idx];
+        uint64_t seg = find_seg_before_for_narrow(m, med, target);
+        if (!seg) continue;
+        uint64_t seg_first = 0u, seg_last = 0u;
+        if (seg == cached_seg[idx]) {
+            seg_first = cached_first[idx];
+            seg_last = cached_last[idx];
+        } else {
+            char path[MULTI_PATH_MAX];
+            stream_scan sc;
+            if (format_seg_path(path, med->dir, seg) &&
+                scan_segment_file(m, path, m->key, m->config.stream.key_len, &sc) &&
+                sc.records > 0u) {
+                seg_first = sc.first_seq;
+                seg_last = sc.last_seq;
+            }
+            cached_seg[idx] = seg;
+            cached_first[idx] = seg_first;
+            cached_last[idx] = seg_last;
+        }
+        if (idx == 0u && seg_last > m->primary_through) seg_last = m->primary_through;
+        if (seg_first != 0u && seg_first <= target && target <= seg_last) {
+            *span_first_out = seg_first;
+            *span_last_out = seg_last;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool mm_multi_narrow_eviction(mm_multi *m, uint64_t *first_io, uint64_t *last_io)
 {
     if (!m || !first_io || !last_io) return false;
     uint64_t nf = *first_io, nl = *last_io;
     if (!nf || nl < nf) return false;
-    while (nf <= nl && seq_is_readable(m, nf)) nf++;
-    while (nl >= nf && seq_is_readable(m, nl)) nl--;
-    if (nf > nl) return false;
+
+    uint64_t cached_seg[MM_MULTI_MAX_MEDIA] = {0};
+    uint64_t cached_first[MM_MULTI_MAX_MEDIA] = {0};
+    uint64_t cached_last[MM_MULTI_MAX_MEDIA] = {0};
+    uint64_t sf = 0u, sl = 0u;
+    while (nf <= nl &&
+           find_readable_span_at(m, nf, cached_seg, cached_first, cached_last, &sf, &sl)) {
+        if (sl == UINT64_MAX || sl >= nl) return false;
+        nf = sl + 1u;
+    }
+    while (nl >= nf &&
+           find_readable_span_at(m, nl, cached_seg, cached_first, cached_last, &sf, &sl)) {
+        if (sf <= nf) return false;
+        nl = sf - 1u;
+    }
     *first_io = nf;
     *last_io = nl;
     return true;
