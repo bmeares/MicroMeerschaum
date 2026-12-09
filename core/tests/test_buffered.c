@@ -2984,7 +2984,7 @@ static int test_narrow_large_gap_bounded_opens(void)
 #ifdef MM_TEST_WRAP_FOPEN
     uint64_t opens_first = read_fopen_count();
     /* 3 SD segments + 1 Flash newest segment + 1 segment open for write <= 20 (NOT 30,000!). */
-    CHECK(opens_first <= 20u);
+    CHECK(opens_first > 0u && opens_first <= 20u);
     reset_fopen_count();
 #endif
     /* Retry flush MUST NOT re-run narrowing (only opens segment file + meta). */
