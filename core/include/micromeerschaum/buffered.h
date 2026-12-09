@@ -78,11 +78,17 @@ mm_journal_status mm_buffered_append(mm_buffered_journal *bj, mm_kind kind,
                                      bool *need_flush);
 
 /* Consumer flush: drains records present in the ring at entry to disk with
- * fsync. When the ring is empty and the producer is idle, materializes any
- * pending multi-medium eviction range requested by mm_journal_delivery_start()
- * / mm_peer_batch() so delivery does not stall. Contract: when delivery returns
- * MM_JOURNAL_BUSY under a buffered owner, call mm_buffered_flush() and retry
- * once. Consumes ring bytes strictly after durable commit. Safe to call on
+ * fsync. When the ring is empty (either at entry or after draining queued
+ * records) and the producer is idle, materializes any pending multi-medium
+ * eviction range requested by mm_journal_delivery_start() / mm_peer_batch()
+ * so delivery does not stall. Contract: when delivery returns MM_JOURNAL_BUSY
+ * under a buffered owner, call mm_buffered_flush() and retry once. Before
+ * committing a staged or reserved eviction marker, flush narrows its range
+ * against currently readable media and cancels an idle reservation if all seqs
+ * became readable and no higher seq was assigned; if a higher seq is already
+ * staged behind the marker (v1 has no zero-loss filler record), the marker is
+ * still written to preserve seq continuity while readable records remain
+ * intact. Consumes ring bytes strictly after durable commit. Safe to call on
  * shutdown, reboot, or periodic flush timer. */
 mm_journal_status mm_buffered_flush(mm_buffered_journal *bj);
 

@@ -30,6 +30,10 @@ struct mm_buffered_journal {
     /* Producer-side staging sequence & floor coordination. */
     uint64_t producer_next_seq;
     uint64_t evict_emitted_gen;
+    uint64_t staged_evict_seq;
+    uint64_t staged_evict_first;
+    uint64_t staged_evict_last;
+    _Atomic uint64_t committed_high;
     _Atomic uint64_t floor_wanted;
     _Atomic uint64_t producer_next_pub;
     _Atomic uint32_t producer_active;
@@ -150,6 +154,7 @@ mm_journal_status mm_buffered_open(mm_buffered_journal **out, mm_journal *journa
         bj->producer_next_seq = mm_journal_high(journal) + 1u;
         bj->default_boot = 1u;
     }
+    atomic_init(&bj->committed_high, m ? mm_multi_high(m) : mm_journal_high(journal));
     atomic_init(&bj->floor_wanted, bj->producer_next_seq);
     atomic_init(&bj->producer_next_pub, bj->producer_next_seq);
     atomic_init(&bj->producer_active, 0u);
@@ -222,14 +227,23 @@ mm_journal_status mm_buffered_append(mm_buffered_journal *bj, mm_kind kind,
         uint64_t ev_first = 0u, ev_last = 0u, ev_gen = 0u;
         if (mm_multi_peek_pending_eviction(m, bj->evict_emitted_gen,
                                            &ev_first, &ev_last, &ev_gen)) {
-            uint64_t floor = atomic_load_explicit(&bj->floor_wanted, memory_order_acquire);
-            uint64_t cand_seq = floor > bj->producer_next_seq ? floor : bj->producer_next_seq;
-            uint8_t loss_payload[MM_LOSS_SIZE];
-            mm_loss loss = {MM_LOSS_EVICTED, ev_first, ev_last};
-            if (mm_loss_encode(loss_payload, &loss, cand_seq) == MM_OK &&
-                push_wire_record(bj, MM_KIND_LOSS, mono_us, boot,
-                                 loss_payload, MM_LOSS_SIZE, need_flush)) {
+            uint64_t committed = atomic_load_explicit(&bj->committed_high, memory_order_acquire);
+            if (bj->staged_evict_seq > committed &&
+                bj->staged_evict_first == ev_first && bj->staged_evict_last == ev_last) {
                 bj->evict_emitted_gen = ev_gen;
+            } else {
+                uint64_t floor = atomic_load_explicit(&bj->floor_wanted, memory_order_acquire);
+                uint64_t cand_seq = floor > bj->producer_next_seq ? floor : bj->producer_next_seq;
+                uint8_t loss_payload[MM_LOSS_SIZE];
+                mm_loss loss = {MM_LOSS_EVICTED, ev_first, ev_last};
+                if (mm_loss_encode(loss_payload, &loss, cand_seq) == MM_OK &&
+                    push_wire_record(bj, MM_KIND_LOSS, mono_us, boot,
+                                     loss_payload, MM_LOSS_SIZE, need_flush)) {
+                    bj->evict_emitted_gen = ev_gen;
+                    bj->staged_evict_seq = bj->producer_next_seq - 1u;
+                    bj->staged_evict_first = ev_first;
+                    bj->staged_evict_last = ev_last;
+                }
             }
         }
     }
@@ -296,9 +310,77 @@ static mm_journal_status commit_eviction_at_seq(mm_buffered_journal *bj, mm_mult
         }
         if (st != MM_JOURNAL_OK) return st;
     }
+    atomic_store_explicit(&bj->committed_high, seq, memory_order_release);
     atomic_fetch_add_explicit(&bj->flushed_records, 1u, memory_order_relaxed);
     atomic_fetch_add_explicit(&bj->flushes, 1u, memory_order_relaxed);
     return MM_JOURNAL_OK;
+}
+
+static bool try_cancel_reserved_eviction(mm_buffered_journal *bj)
+{
+    uint64_t cand = bj->reserved_evict_seq;
+    if (!cand) return true;
+    if (atomic_load_explicit(&bj->producer_active, memory_order_seq_cst) != 0u)
+        return false;
+    size_t tail = atomic_load_explicit(&bj->tail, memory_order_relaxed);
+    if (atomic_load_explicit(&bj->head, memory_order_acquire) != tail)
+        return false;
+    if (atomic_load_explicit(&bj->producer_next_pub, memory_order_acquire) != cand)
+        return false;
+
+    uint64_t expected = cand + 1u;
+    if (!atomic_compare_exchange_strong_explicit(&bj->floor_wanted, &expected, cand,
+                                                 memory_order_seq_cst,
+                                                 memory_order_seq_cst)) {
+        return false;
+    }
+    if (atomic_load_explicit(&bj->producer_active, memory_order_seq_cst) != 0u ||
+        atomic_load_explicit(&bj->head, memory_order_acquire) != tail ||
+        atomic_load_explicit(&bj->producer_next_pub, memory_order_acquire) != cand) {
+        uint64_t cur = atomic_load_explicit(&bj->floor_wanted, memory_order_seq_cst);
+        while (cand + 1u > cur &&
+               !atomic_compare_exchange_weak_explicit(&bj->floor_wanted, &cur, cand + 1u,
+                                                      memory_order_seq_cst,
+                                                      memory_order_seq_cst)) {
+        }
+        return false;
+    }
+    bj->reserved_evict_seq = 0u;
+    return true;
+}
+
+static void narrow_staged_evictions(mm_multi *m, uint8_t *buf, size_t len)
+{
+    size_t off = 0u;
+    while (off + MM_RECORD_HEADER_SIZE <= len) {
+        uint8_t *rh = buf + off;
+        uint32_t plen = mm_get32(rh + 4);
+        size_t total = MM_RECORD_HEADER_SIZE + (size_t)plen;
+        if (total > len - off) break;
+        if (rh[3] == MM_KIND_LOSS && plen == MM_LOSS_SIZE) {
+            uint64_t seq = mm_get64(rh + 8);
+            uint64_t mono_us = mm_get64(rh + 16);
+            uint32_t boot = mm_get32(rh + 24);
+            mm_loss loss;
+            if (mm_loss_decode(rh + MM_RECORD_HEADER_SIZE, plen, seq, &loss) == MM_OK &&
+                loss.kind == MM_LOSS_EVICTED) {
+                uint64_t nf = loss.first, nl = loss.last;
+                if (mm_multi_narrow_eviction(m, &nf, &nl) &&
+                    (nf != loss.first || nl != loss.last)) {
+                    mm_loss narrowed = {MM_LOSS_EVICTED, nf, nl};
+                    uint8_t lp[MM_LOSS_SIZE];
+                    uint8_t nh[MM_RECORD_HEADER_SIZE];
+                    if (mm_loss_encode(lp, &narrowed, seq) == MM_OK &&
+                        mm_record_header(nh, MM_KIND_LOSS, seq, mono_us, boot,
+                                         lp, MM_LOSS_SIZE) == MM_OK) {
+                        memcpy(rh, nh, MM_RECORD_HEADER_SIZE);
+                        memcpy(rh + MM_RECORD_HEADER_SIZE, lp, MM_LOSS_SIZE);
+                    }
+                }
+            }
+        }
+        off += total;
+    }
 }
 
 static mm_journal_status commit_reserved_eviction(mm_buffered_journal *bj, mm_multi *m)
@@ -309,9 +391,15 @@ static mm_journal_status commit_reserved_eviction(mm_buffered_journal *bj, mm_mu
         bj->reserved_evict_seq = 0u;
         return MM_JOURNAL_OK;
     }
-    mm_journal_status st = commit_eviction_at_seq(bj, m, seq,
-                                                  bj->reserved_evict_first,
-                                                  bj->reserved_evict_last);
+    uint64_t ev_first = bj->reserved_evict_first;
+    uint64_t ev_last = bj->reserved_evict_last;
+    if (mm_multi_narrow_eviction(m, &ev_first, &ev_last)) {
+        bj->reserved_evict_first = ev_first;
+        bj->reserved_evict_last = ev_last;
+    } else if (try_cancel_reserved_eviction(bj)) {
+        return MM_JOURNAL_OK;
+    }
+    mm_journal_status st = commit_eviction_at_seq(bj, m, seq, ev_first, ev_last);
     if (st == MM_JOURNAL_OK) bj->reserved_evict_seq = 0u;
     return st;
 }
@@ -333,6 +421,7 @@ static mm_journal_status claim_idle_eviction(mm_buffered_journal *bj, mm_multi *
     if (bj->reserved_evict_seq != 0u) return commit_reserved_if_idle(bj, m);
     uint64_t ev_first = 0u, ev_last = 0u;
     if (!mm_multi_get_pending_eviction(m, &ev_first, &ev_last)) return MM_JOURNAL_OK;
+    if (!mm_multi_narrow_eviction(m, &ev_first, &ev_last)) return MM_JOURNAL_OK;
 
     if (atomic_load_explicit(&bj->producer_active, memory_order_seq_cst) != 0u)
         return MM_JOURNAL_OK;
@@ -420,6 +509,7 @@ mm_journal_status mm_buffered_flush(mm_buffered_journal *bj)
             mm_journal_status st = ensure_scratch(bj, run_bytes);
             if (st != MM_JOURNAL_OK) return st;
             ring_read_at(bj->buf, bj->cap, tail, bj->scratch, run_bytes);
+            narrow_staged_evictions(m, bj->scratch, run_bytes);
 
             size_t active_before = mm_multi_active_medium(m);
             st = mm_multi_append_encoded(m, bj->scratch, run_bytes, first_seq, last_seq, first_boot);
@@ -436,6 +526,7 @@ mm_journal_status mm_buffered_flush(mm_buffered_journal *bj)
                 first_seq <= bj->reserved_evict_seq && bj->reserved_evict_seq <= last_seq) {
                 bj->reserved_evict_seq = 0u;
             }
+            atomic_store_explicit(&bj->committed_high, last_seq, memory_order_release);
             /* Consume strictly AFTER durable fsync commit succeeded. */
             tail = (tail + run_bytes) % bj->cap;
             atomic_store_explicit(&bj->tail, tail, memory_order_release);
@@ -461,12 +552,15 @@ mm_journal_status mm_buffered_flush(mm_buffered_journal *bj)
             tail = (tail + first_len) % bj->cap;
             atomic_store_explicit(&bj->tail, tail, memory_order_release);
             budget -= first_len;
+            atomic_store_explicit(&bj->committed_high, seq, memory_order_release);
             atomic_fetch_add_explicit(&bj->flushed_records, 1u, memory_order_relaxed);
             atomic_fetch_add_explicit(&bj->flushes, 1u, memory_order_relaxed);
         }
     }
-    if (m && bj->reserved_evict_seq != 0u)
-        return commit_reserved_if_idle(bj, m);
+    if (m) {
+        mm_journal_status ist = claim_idle_eviction(bj, m);
+        if (ist != MM_JOURNAL_OK) return ist;
+    }
     return MM_JOURNAL_OK;
 }
 

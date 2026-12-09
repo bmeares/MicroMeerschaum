@@ -315,6 +315,7 @@ static bool meta_erase(mm_multi *m, const char *key)
 
 static void publish_buffered_evict_req(mm_multi *m, uint64_t first, uint64_t last)
 {
+    if (m->buffered_evict_first == first && m->buffered_evict_last == last) return;
     m->buffered_evict_first = first;
     m->buffered_evict_last = last;
     uint64_t g = atomic_load_explicit(&m->pending_evict_gen, memory_order_relaxed);
@@ -561,7 +562,6 @@ static void retire_oldest(mm_multi *m)
             if (!other->mounted || !other->dir || other->segment_count == 0u ||
                 other->newest_seq < oldest)
                 continue;
-            if (j == 0u && oldest > m->primary_through) continue;
             if (other->newest_seq == oldest) {
                 other_has_same = true;
                 break;
@@ -589,7 +589,6 @@ static void retire_oldest(mm_multi *m)
                 }
             }
             if (other_has_same) break;
-            if (j == 0u && cand > m->primary_through) cand = 0u;
             if (cand != 0u && cand < next_first) next_first = cand;
         }
         uint64_t retired_last = other_has_same ? 0u : (next_first - 1u);
@@ -711,7 +710,13 @@ static mm_journal_status write_run_internal(mm_multi *m, const uint8_t *records,
         fflush(m->seg_file) != 0 ||
         sync_fd(m, fileno(m->seg_file)) < 0) {
         uint64_t failed_first = m->seg_first;
+        if (!newly_opened) {
+            if (ftruncate(fileno(m->seg_file), (off_t)m->seg_size) != 0) {
+                /* Best-effort rollback of uncommitted tail bytes. */
+            }
+        }
         close_open_segment(m);
+        forget_cursors(m);
         if (newly_opened) {
             char path[MULTI_PATH_MAX];
             if (med->dir && format_seg_path(path, med->dir, failed_first) &&
@@ -1809,6 +1814,19 @@ bool mm_multi_get_pending_eviction(const mm_multi *m, uint64_t *first_out, uint6
         return false;
     *first_out = m->buffered_evict_first;
     *last_out = m->buffered_evict_last;
+    return true;
+}
+
+bool mm_multi_narrow_eviction(mm_multi *m, uint64_t *first_io, uint64_t *last_io)
+{
+    if (!m || !first_io || !last_io) return false;
+    uint64_t nf = *first_io, nl = *last_io;
+    if (!nf || nl < nf) return false;
+    while (nf <= nl && seq_is_readable(m, nf)) nf++;
+    while (nl >= nf && seq_is_readable(m, nl)) nl--;
+    if (nf > nl) return false;
+    *first_io = nf;
+    *last_io = nl;
     return true;
 }
 
