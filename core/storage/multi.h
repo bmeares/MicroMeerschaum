@@ -47,5 +47,6 @@ void mm_multi_release_buffered(mm_multi *m);
 bool mm_multi_peek_pending_eviction(const mm_multi *m, uint64_t last_seen_gen,
                                     uint64_t *first_out, uint64_t *last_out,
                                     uint64_t *gen_out);
+bool mm_multi_get_pending_eviction(const mm_multi *m, uint64_t *first_out, uint64_t *last_out);
 
 #endif

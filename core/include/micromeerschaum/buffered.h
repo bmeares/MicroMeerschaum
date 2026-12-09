@@ -78,8 +78,10 @@ mm_journal_status mm_buffered_append(mm_buffered_journal *bj, mm_kind kind,
                                      bool *need_flush);
 
 /* Consumer flush: drains records present in the ring at entry to disk with
- * fsync. Consumes ring bytes strictly after durable commit. Safe to call on
- * shutdown, reboot, or periodic flush timer. */
+ * fsync, and when the ring is empty and the producer is idle, materializes any
+ * pending multi-medium eviction range so delivery does not stall. Consumes ring
+ * bytes strictly after durable commit. Safe to call on shutdown, reboot, or
+ * periodic flush timer. */
 mm_journal_status mm_buffered_flush(mm_buffered_journal *bj);
 
 /* Coordinate a sequence-floor jump with both the underlying journal and the

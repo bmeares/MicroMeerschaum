@@ -31,6 +31,9 @@ struct mm_buffered_journal {
     uint64_t producer_next_seq;
     uint64_t evict_emitted_gen;
     _Atomic uint64_t floor_wanted;
+    _Atomic uint64_t producer_next_pub;
+    _Atomic uint32_t producer_active;
+    uint64_t reserved_evict_seq;
     uint32_t default_boot;
 
     _Atomic uint64_t pending_drops;
@@ -146,6 +149,8 @@ mm_journal_status mm_buffered_open(mm_buffered_journal **out, mm_journal *journa
         bj->default_boot = 1u;
     }
     atomic_init(&bj->floor_wanted, bj->producer_next_seq);
+    atomic_init(&bj->producer_next_pub, bj->producer_next_seq);
+    atomic_init(&bj->producer_active, 0u);
 
     *out = bj;
     return MM_JOURNAL_OK;
@@ -204,6 +209,10 @@ mm_journal_status mm_buffered_append(mm_buffered_journal *bj, mm_kind kind,
         (kind != MM_KIND_DATA && kind != MM_KIND_LOSS))
         return MM_JOURNAL_INVALID;
 
+    atomic_store_explicit(&bj->producer_active, 1u, memory_order_seq_cst);
+    uint64_t init_floor = atomic_load_explicit(&bj->floor_wanted, memory_order_seq_cst);
+    if (init_floor > bj->producer_next_seq) bj->producer_next_seq = init_floor;
+
     /* Materialize any pending multi-medium eviction range before this record
      * so the buffered producer stays the sole sequence allocator. */
     mm_multi *m = bj->multi;
@@ -239,6 +248,7 @@ mm_journal_status mm_buffered_append(mm_buffered_journal *bj, mm_kind kind,
         }
     }
 
+    mm_journal_status ret = MM_JOURNAL_OK;
     if (!push_wire_record(bj, kind, mono_us, boot, payload, len, need_flush)) {
         if (kind == MM_KIND_DATA) {
             if (bj->emit_missed_loss)
@@ -246,9 +256,11 @@ mm_journal_status mm_buffered_append(mm_buffered_journal *bj, mm_kind kind,
             atomic_fetch_add_explicit(&bj->total_drops, 1u, memory_order_relaxed);
         }
         if (need_flush) *need_flush = true;
-        return MM_JOURNAL_FULL;
+        ret = MM_JOURNAL_FULL;
     }
-    return MM_JOURNAL_OK;
+    atomic_store_explicit(&bj->producer_next_pub, bj->producer_next_seq, memory_order_relaxed);
+    atomic_store_explicit(&bj->producer_active, 0u, memory_order_seq_cst);
+    return ret;
 }
 
 static mm_journal_status ensure_scratch(mm_buffered_journal *bj, size_t need)
@@ -261,15 +273,93 @@ static mm_journal_status ensure_scratch(mm_buffered_journal *bj, size_t need)
     return MM_JOURNAL_OK;
 }
 
+static mm_journal_status commit_eviction_at_seq(mm_buffered_journal *bj, mm_multi *m,
+                                                uint64_t seq, uint64_t ev_first, uint64_t ev_last)
+{
+    uint8_t frame[LOSS_FRAME];
+    mm_loss loss = {MM_LOSS_EVICTED, ev_first, ev_last};
+    if (mm_loss_encode(frame + MM_RECORD_HEADER_SIZE, &loss, seq) != MM_OK)
+        return MM_JOURNAL_INVALID;
+    uint32_t boot = mm_multi_boot(m);
+    if (mm_record_header(frame, MM_KIND_LOSS, seq, 0u, boot,
+                         frame + MM_RECORD_HEADER_SIZE, MM_LOSS_SIZE) != MM_OK)
+        return MM_JOURNAL_INVALID;
+
+    size_t active_before = mm_multi_active_medium(m);
+    mm_journal_status st = mm_multi_append_encoded(m, frame, sizeof frame, seq, seq, boot);
+    if (st != MM_JOURNAL_OK) {
+        atomic_fetch_add_explicit(&bj->flush_errors, 1u, memory_order_relaxed);
+        if (mm_multi_active_medium(m) != active_before) {
+            st = mm_multi_append_encoded(m, frame, sizeof frame, seq, seq, boot);
+        }
+        if (st != MM_JOURNAL_OK) return st;
+    }
+    atomic_fetch_add_explicit(&bj->flushed_records, 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&bj->flushes, 1u, memory_order_relaxed);
+    return MM_JOURNAL_OK;
+}
+
+static mm_journal_status flush_idle_pending_evictions(mm_buffered_journal *bj, mm_multi *m)
+{
+    uint64_t ev_first = 0u, ev_last = 0u;
+    while (mm_multi_get_pending_eviction(m, &ev_first, &ev_last)) {
+        uint64_t cand = bj->reserved_evict_seq;
+        if (cand == 0u) {
+            if (atomic_load_explicit(&bj->producer_active, memory_order_seq_cst) != 0u)
+                return MM_JOURNAL_OK;
+            size_t tail = atomic_load_explicit(&bj->tail, memory_order_relaxed);
+            if (atomic_load_explicit(&bj->head, memory_order_acquire) != tail)
+                return MM_JOURNAL_OK;
+
+            cand = atomic_load_explicit(&bj->producer_next_pub, memory_order_acquire);
+            uint64_t floor = atomic_load_explicit(&bj->floor_wanted, memory_order_acquire);
+            if (floor > cand) cand = floor;
+            uint64_t high = mm_multi_high(m);
+            if (high == UINT64_MAX) return MM_JOURNAL_FULL;
+            if (cand <= high) cand = high + 1u;
+            if (cand <= ev_last) cand = ev_last + 1u;
+            if (cand == UINT64_MAX) return MM_JOURNAL_FULL;
+
+            /* Dekker seq_cst fence against mm_buffered_append() before claiming cand. */
+            uint64_t cur = atomic_load_explicit(&bj->floor_wanted, memory_order_seq_cst);
+            while (cand + 1u > cur &&
+                   !atomic_compare_exchange_weak_explicit(&bj->floor_wanted, &cur, cand + 1u,
+                                                          memory_order_seq_cst,
+                                                          memory_order_seq_cst)) {
+            }
+            while (atomic_load_explicit(&bj->producer_active, memory_order_seq_cst) != 0u) {
+            }
+            size_t head_after = atomic_load_explicit(&bj->head, memory_order_acquire);
+            if (head_after != tail) {
+                uint8_t rh[MM_RECORD_HEADER_SIZE];
+                ring_read_at(bj->buf, bj->cap, tail, rh, MM_RECORD_HEADER_SIZE);
+                uint64_t ring_first = mm_get64(rh + 8);
+                if (ring_first <= cand) return MM_JOURNAL_OK;
+            }
+        }
+        mm_journal_status st = commit_eviction_at_seq(bj, m, cand, ev_first, ev_last);
+        if (st != MM_JOURNAL_OK) {
+            bj->reserved_evict_seq = cand;
+            return st;
+        }
+        bj->reserved_evict_seq = 0u;
+    }
+    bj->reserved_evict_seq = 0u;
+    return MM_JOURNAL_OK;
+}
+
 mm_journal_status mm_buffered_flush(mm_buffered_journal *bj)
 {
     if (!bj) return MM_JOURNAL_INVALID;
+    mm_multi *m = bj->multi;
+    if (m && bj->reserved_evict_seq != 0u) {
+        mm_journal_status rst = flush_idle_pending_evictions(bj, m);
+        if (rst != MM_JOURNAL_OK) return rst;
+    }
     size_t head = atomic_load_explicit(&bj->head, memory_order_acquire);
     size_t tail = atomic_load_explicit(&bj->tail, memory_order_relaxed);
     size_t budget = ring_used_from(head, tail, bj->cap);
-    if (!budget) return MM_JOURNAL_OK;
-
-    mm_multi *m = mm_journal_multi_handle(bj->journal);
+    if (!budget) return m ? flush_idle_pending_evictions(bj, m) : MM_JOURNAL_OK;
 
     while (budget > 0u) {
         uint8_t rh[MM_RECORD_HEADER_SIZE];

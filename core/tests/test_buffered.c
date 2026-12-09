@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define CHECK(cond) do { if (!(cond)) { \
@@ -715,48 +716,6 @@ static mm_journal_status strict_drain_exchange(void *ctx, const uint8_t *data, s
     return MM_JOURNAL_OK;
 }
 
-typedef struct {
-    uint64_t floor, boot, sd_bad, acked, evict_first, evict_last;
-    bool has_floor, has_boot, has_sd_bad, has_acked, has_evict_first, has_evict_last;
-} kv_meta_state;
-
-static bool kv_meta_get(void *ctx, const char *key, uint64_t *out)
-{
-    kv_meta_state *m = ctx;
-    if (!strcmp(key, "floor") && m->has_floor) { *out = m->floor; return true; }
-    if (!strcmp(key, "boot") && m->has_boot) { *out = m->boot; return true; }
-    if (!strcmp(key, "sd_bad") && m->has_sd_bad) { *out = m->sd_bad; return true; }
-    if (!strcmp(key, "acked") && m->has_acked) { *out = m->acked; return true; }
-    if (!strcmp(key, "evict_first") && m->has_evict_first) { *out = m->evict_first; return true; }
-    if (!strcmp(key, "evict_last") && m->has_evict_last) { *out = m->evict_last; return true; }
-    return false;
-}
-
-static bool kv_meta_set(void *ctx, const char *key, uint64_t value)
-{
-    kv_meta_state *m = ctx;
-    if (!strcmp(key, "floor")) { m->floor = value; m->has_floor = true; return true; }
-    if (!strcmp(key, "boot")) { m->boot = value; m->has_boot = true; return true; }
-    if (!strcmp(key, "sd_bad")) { m->sd_bad = value; m->has_sd_bad = true; return true; }
-    if (!strcmp(key, "acked")) { m->acked = value; m->has_acked = true; return true; }
-    if (!strcmp(key, "evict_first")) { m->evict_first = value; m->has_evict_first = true; return true; }
-    if (!strcmp(key, "evict_last")) { m->evict_last = value; m->has_evict_last = true; return true; }
-    return false;
-}
-
-static bool kv_meta_erase(void *ctx, const char *key)
-{
-    kv_meta_state *m = ctx;
-    bool had = false;
-    if (!strcmp(key, "floor")) { had = m->has_floor; m->has_floor = false; m->floor = 0; }
-    else if (!strcmp(key, "boot")) { had = m->has_boot; m->has_boot = false; m->boot = 0; }
-    else if (!strcmp(key, "sd_bad")) { had = m->has_sd_bad; m->has_sd_bad = false; m->sd_bad = 0; }
-    else if (!strcmp(key, "acked")) { had = m->has_acked; m->has_acked = false; m->acked = 0; }
-    else if (!strcmp(key, "evict_first")) { had = m->has_evict_first; m->has_evict_first = false; m->evict_first = 0; }
-    else if (!strcmp(key, "evict_last")) { had = m->has_evict_last; m->has_evict_last = false; m->evict_last = 0; }
-    return had;
-}
-
 static int test_buffered_eviction_interleaving_strict_receiver(void)
 {
     char sd_dir[128] = "/tmp/mm-buf-ev-sd-XXXXXX";
@@ -873,15 +832,21 @@ static int test_buffered_eviction_interleaving_strict_receiver(void)
     CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
     CHECK(mm_journal_high(j) == 20u);
 
-    /* Delivery probe sees gap 11..19: must defer to producer instead of writing at seq 21. */
+    /* Delivery probe sees gap 11..19: must defer to producer instead of writing at seq 21,
+     * and must NOT count skipped_seqs while returning BUSY (count once on OK). */
+    CHECK(mm_journal_multi_stats(j, &mst));
+    uint64_t skipped_before = mst.skipped_seqs;
+    CHECK(mm_journal_delivery_start(j, 11u, &dstart) == MM_JOURNAL_BUSY);
     CHECK(mm_journal_delivery_start(j, 11u, &dstart) == MM_JOURNAL_BUSY);
     CHECK(mm_journal_high(j) == 20u);
+    CHECK(mm_journal_multi_stats(j, &mst) && mst.skipped_seqs == skipped_before);
 
     memset(payload, 0xB5, sizeof payload);
     CHECK(mm_buffered_append(bj, MM_KIND_DATA, 2100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
     CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
     CHECK(mm_journal_high(j) == 22u);
     CHECK(mm_journal_delivery_start(j, 11u, &dstart) == MM_JOURNAL_OK && dstart == 21u);
+    CHECK(mm_journal_multi_stats(j, &mst) && mst.skipped_seqs == skipped_before + 9u);
 
     CHECK(mm_send_window(j, 5460545, strict_drain_exchange, &sc, batch_buf, sizeof batch_buf, 16, &sr) == MM_JOURNAL_OK);
     CHECK(sc.monotone_ok);
@@ -1012,6 +977,48 @@ static int test_buffered_inflight_multichunk_retire_and_coalesce(void)
     return 0;
 }
 
+/* 4-key-only metadata store (matches legacy callers that only persist floor/boot/sd_bad/acked). */
+typedef struct {
+    uint64_t floor, boot, sd_bad, acked;
+    bool has_floor, has_boot, has_sd_bad, has_acked;
+    bool saw_unknown_key;
+} kv4_meta_state;
+
+static bool kv4_meta_get(void *ctx, const char *key, uint64_t *out)
+{
+    kv4_meta_state *m = ctx;
+    if (!strcmp(key, "floor") && m->has_floor) { *out = m->floor; return true; }
+    if (!strcmp(key, "boot") && m->has_boot) { *out = m->boot; return true; }
+    if (!strcmp(key, "sd_bad") && m->has_sd_bad) { *out = m->sd_bad; return true; }
+    if (!strcmp(key, "acked") && m->has_acked) { *out = m->acked; return true; }
+    if (strcmp(key, "floor") && strcmp(key, "boot") && strcmp(key, "sd_bad") && strcmp(key, "acked"))
+        m->saw_unknown_key = true;
+    return false;
+}
+
+static bool kv4_meta_set(void *ctx, const char *key, uint64_t value)
+{
+    kv4_meta_state *m = ctx;
+    if (!strcmp(key, "floor")) { m->floor = value; m->has_floor = true; return true; }
+    if (!strcmp(key, "boot")) { m->boot = value; m->has_boot = true; return true; }
+    if (!strcmp(key, "sd_bad")) { m->sd_bad = value; m->has_sd_bad = true; return true; }
+    if (!strcmp(key, "acked")) { m->acked = value; m->has_acked = true; return true; }
+    m->saw_unknown_key = true;
+    return false;
+}
+
+static bool kv4_meta_erase(void *ctx, const char *key)
+{
+    kv4_meta_state *m = ctx;
+    bool had = false;
+    if (!strcmp(key, "floor")) { had = m->has_floor; m->has_floor = false; m->floor = 0; }
+    else if (!strcmp(key, "boot")) { had = m->has_boot; m->has_boot = false; m->boot = 0; }
+    else if (!strcmp(key, "sd_bad")) { had = m->has_sd_bad; m->has_sd_bad = false; m->sd_bad = 0; }
+    else if (!strcmp(key, "acked")) { had = m->has_acked; m->has_acked = false; m->acked = 0; }
+    else m->saw_unknown_key = true;
+    return had;
+}
+
 static int run_pending_eviction_reboot_case(bool use_custom_meta)
 {
     char sd_dir[128] = "/tmp/mm-buf-rb-sd-XXXXXX";
@@ -1026,8 +1033,8 @@ static int run_pending_eviction_reboot_case(bool use_custom_meta)
         .issuer = 5460545,
         .destination = 5460545,
     };
-    kv_meta_state kvs = {0};
-    mm_meta_store meta = {kv_meta_get, kv_meta_set, kv_meta_erase, &kvs};
+    kv4_meta_state kvs = {0};
+    mm_meta_store meta = {kv4_meta_get, kv4_meta_set, kv4_meta_erase, &kvs};
     countdown_space cs = {.low_remaining = 0};
     mm_multi_options mopt = {
         .media = {
@@ -1070,11 +1077,21 @@ static int run_pending_eviction_reboot_case(bool use_custom_meta)
     CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
     CHECK(mm_journal_high(j) == 8u);
 
+    /* Verify no v2 mm_multi.meta file and no extra NVS keys are written. */
+    if (use_custom_meta) {
+        CHECK(!kvs.saw_unknown_key);
+    } else {
+        char mpath[256];
+        struct stat mst;
+        CHECK(snprintf(mpath, sizeof mpath, "%s/mm_multi.meta", sd_dir) < (int)sizeof mpath);
+        CHECK(stat(mpath, &mst) == 0 && mst.st_size == 44);
+    }
+
     /* Simulate power loss before the producer runs again. */
     mm_buffered_close(bj);
     mm_journal_close(j);
 
-    /* Reopen after reboot; pending eviction (1..4) must survive and emit before the next record. */
+    /* Reopen after reboot; gap (1..4) must be re-derived from scan_medium_index. */
     CHECK(mm_journal_open_multi(&j, &cfg, &mopt) == MM_JOURNAL_OK);
     CHECK(mm_buffered_open(&bj, j, &bopt) == MM_JOURNAL_OK);
 
@@ -1093,6 +1110,37 @@ static int run_pending_eviction_reboot_case(bool use_custom_meta)
     CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
     CHECK(mm_journal_high(j) == 10u);
 
+    /* Now write 4 more records across 2 newer segments (11..12, 13..14) so seq 9
+     * (MM_LOSS_EVICTED(1..4)) sits in an OLDER segment while confirmed stays 0. */
+    for (uint64_t seg = 0; seg < 2u; seg++) {
+        for (uint64_t k = 0; k < 2u; k++) {
+            uint64_t n = 11u + seg * 2u + k;
+            memset(payload, (uint8_t)(0x40u + n), sizeof payload);
+            CHECK(mm_buffered_append(bj, MM_KIND_DATA, n * 100u, 3, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+        }
+        CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    }
+    CHECK(mm_journal_high(j) == 14u);
+
+    /* Reboot again with confirmed == 0 and MM_LOSS_EVICTED(1..4) in an older segment:
+     * reopen must find the committed eviction in the older segment and NOT emit a duplicate! */
+    mm_buffered_close(bj);
+    mm_journal_close(j);
+    CHECK(mm_journal_open_multi(&j, &cfg, &mopt) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_open(&bj, j, &bopt) == MM_JOURNAL_OK);
+    if (use_custom_meta) CHECK(!kvs.saw_unknown_key);
+
+    uint64_t dstart = 0;
+    CHECK(mm_journal_delivery_start(j, 1u, &dstart) == MM_JOURNAL_OK && dstart == 9u);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 14u);
+
+    /* Next append must advance high by only 1 (DATA at seq 15, no duplicate LOSS). */
+    memset(payload, 0xEE, sizeof payload);
+    CHECK(mm_buffered_append(bj, MM_KIND_DATA, 1500u, 4, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 15u);
+
     mm_journal_config dcfg = cfg;
     dcfg.mode = MM_JOURNAL_RECEIVER;
     mm_journal *dest = NULL;
@@ -1103,7 +1151,7 @@ static int run_pending_eviction_reboot_case(bool use_custom_meta)
     mm_send_result sr = {0};
     CHECK(mm_send_window(j, 5460545, strict_drain_exchange, &sc, batch_buf, sizeof batch_buf, 16, &sr) == MM_JOURNAL_OK);
     CHECK(sc.monotone_ok);
-    CHECK(sr.through == 10u && mm_journal_confirmed(j) == 10u && mm_journal_prefix(dest) == 10u);
+    CHECK(sr.through == 15u && mm_journal_confirmed(j) == 15u && mm_journal_prefix(dest) == 15u);
 
     uint8_t wire[300];
     size_t used = 0;
@@ -1114,6 +1162,10 @@ static int run_pending_eviction_reboot_case(bool use_custom_meta)
     CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK && rec.kind == MM_KIND_LOSS && rec.seq == 9u);
     CHECK(mm_loss_decode(rec.payload, rec.len, rec.seq, &loss) == MM_OK);
     CHECK(loss.kind == MM_LOSS_EVICTED && loss.first == 1u && loss.last == 4u);
+
+    /* Verify seq 15 is DATA (no duplicate LOSS emitted on reboot). */
+    CHECK(mm_journal_read(dest, 15u, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+    CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK && rec.kind == MM_KIND_DATA && rec.seq == 15u);
 
     mm_journal_close(dest);
     mm_buffered_close(bj);
@@ -1130,6 +1182,521 @@ static int test_buffered_pending_eviction_survives_reboot(void)
     return 0;
 }
 
+static int test_buffered_idle_producer_eviction_drains(void)
+{
+    char sd_dir[128] = "/tmp/mm-buf-idle-sd-XXXXXX";
+    char ds_dir[128] = "/tmp/mm-buf-idle-ds-XXXXXX";
+    CHECK(mkdtemp(sd_dir) && mkdtemp(ds_dir));
+
+    const char *key = "sensor\x1f" "idle\x1f" "loc";
+    mm_journal_config cfg = {
+        .stream = {505, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    countdown_space cs = {.low_remaining = 0};
+    mm_multi_options mopt = {
+        .media = {
+            {.dir = sd_dir, .segment_bytes = 512, .min_free_percent = 25,
+             .expected = true, .free_space = countdown_free_space, .ctx = &cs},
+        },
+        .medium_count = 1,
+        .emit_gap_loss = true,
+    };
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &mopt) == MM_JOURNAL_OK);
+
+    uint8_t ring[4096];
+    mm_buffered_options bopt = {
+        .ring_buf = ring,
+        .ring_capacity = sizeof ring,
+        .high_water_percent = 90,
+    };
+    mm_buffered_journal *bj = NULL;
+    CHECK(mm_buffered_open(&bj, j, &bopt) == MM_JOURNAL_OK);
+
+    uint8_t payload[200];
+    bool need_flush = false;
+    for (uint64_t seg = 0; seg < 3u; seg++) {
+        for (uint64_t k = 0; k < 2u; k++) {
+            uint64_t n = seg * 2u + k + 1u;
+            memset(payload, (uint8_t)(0x10u + n), sizeof payload);
+            CHECK(mm_buffered_append(bj, MM_KIND_DATA, n * 100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+        }
+        CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    }
+
+    /* Retire segments 1..2 and 3..4 during flush, then producer goes IDLE (no new append). */
+    for (uint64_t n = 7u; n <= 8u; n++) {
+        memset(payload, (uint8_t)(0x10u + n), sizeof payload);
+        CHECK(mm_buffered_append(bj, MM_KIND_DATA, n * 100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    }
+    cs.low_remaining = 2;
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+
+    /* Idle tick: mm_buffered_flush() on empty ring materializes MM_LOSS_EVICTED(1..4)
+     * without requiring any new mm_buffered_append(). */
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 9u);
+
+    uint64_t dstart = 0;
+    CHECK(mm_journal_delivery_start(j, 1u, &dstart) == MM_JOURNAL_OK && dstart == 9u);
+
+    mm_journal_config dcfg = cfg;
+    dcfg.mode = MM_JOURNAL_RECEIVER;
+    mm_journal *dest = NULL;
+    CHECK(mm_journal_open(&dest, ds_dir, &dcfg, true) == MM_JOURNAL_OK);
+
+    strict_drain_ctx sc = {dest, 505, 0, 0, true};
+    uint8_t batch_buf[4096];
+    mm_send_result sr = {0};
+    CHECK(mm_send_window(j, 5460545, strict_drain_exchange, &sc, batch_buf, sizeof batch_buf, 16, &sr) == MM_JOURNAL_OK);
+    CHECK(sc.monotone_ok && sr.through == 9u && mm_journal_prefix(dest) == 9u);
+
+    /* Producer wakes up later: must get seq 10 (no collision with seq 9!). */
+    memset(payload, 0xAA, sizeof payload);
+    CHECK(mm_buffered_append(bj, MM_KIND_DATA, 1000u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 10u);
+
+    /* Also test idle producer after a delivery probe discovers a floor-jump gap (11..19). */
+    CHECK(mm_buffered_raise_floor(bj, 20u) == MM_JOURNAL_OK);
+    memset(payload, 0xBB, sizeof payload);
+    CHECK(mm_buffered_append(bj, MM_KIND_DATA, 2000u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 20u);
+
+    /* Drain seq 10 first so confirmed == 10. */
+    CHECK(mm_send_window(j, 5460545, strict_drain_exchange, &sc, batch_buf, sizeof batch_buf, 1, &sr) == MM_JOURNAL_OK);
+    CHECK(mm_journal_confirmed(j) == 10u);
+
+    /* Probe gap 11..19 while producer is idle -> BUSY, then empty-ring flush resolves it! */
+    CHECK(mm_journal_delivery_start(j, 11u, &dstart) == MM_JOURNAL_BUSY);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 21u);
+    CHECK(mm_journal_delivery_start(j, 11u, &dstart) == MM_JOURNAL_OK && dstart == 21u);
+
+    CHECK(mm_send_window(j, 5460545, strict_drain_exchange, &sc, batch_buf, sizeof batch_buf, 16, &sr) == MM_JOURNAL_OK);
+    CHECK(sc.monotone_ok && sr.through == 21u && mm_journal_prefix(dest) == 21u);
+
+    /* Producer wakes up again -> gets seq 22 cleanly. */
+    memset(payload, 0xCC, sizeof payload);
+    CHECK(mm_buffered_append(bj, MM_KIND_DATA, 2200u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 22u);
+    CHECK(mm_send_window(j, 5460545, strict_drain_exchange, &sc, batch_buf, sizeof batch_buf, 16, &sr) == MM_JOURNAL_OK);
+    CHECK(sc.monotone_ok && sr.through == 22u && mm_journal_prefix(dest) == 22u);
+
+    mm_journal_close(dest);
+    mm_buffered_close(bj);
+    mm_journal_close(j);
+    cleanup_test_dir(sd_dir);
+    cleanup_test_dir(ds_dir);
+    return 0;
+}
+
+static int test_buffered_probe_next_confirmed_cases(void)
+{
+    /* Case A: fully confirmed missing range [1..4] with from = 1 <= confirmed = 4. */
+    char dir_a[128] = "/tmp/mm-buf-pcA-XXXXXX";
+    CHECK(mkdtemp(dir_a) != NULL);
+
+    const char *key = "sensor\x1f" "pc\x1f" "loc";
+    mm_journal_config cfg = {
+        .stream = {506, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    mm_multi_options mopt_a = {
+        .media = {
+            {.dir = dir_a, .segment_bytes = 512, .reclaim_confirmed = true, .expected = true},
+        },
+        .medium_count = 1,
+        .emit_gap_loss = true,
+    };
+    mm_journal *ja = NULL;
+    CHECK(mm_journal_open_multi(&ja, &cfg, &mopt_a) == MM_JOURNAL_OK);
+
+    uint8_t ring[4096];
+    mm_buffered_options bopt = {
+        .ring_buf = ring,
+        .ring_capacity = sizeof ring,
+        .high_water_percent = 90,
+    };
+    mm_buffered_journal *bja = NULL;
+    CHECK(mm_buffered_open(&bja, ja, &bopt) == MM_JOURNAL_OK);
+
+    uint8_t payload[200];
+    bool need_flush = false;
+    for (uint64_t seg = 0; seg < 4u; seg++) {
+        for (uint64_t k = 0; k < 2u; k++) {
+            uint64_t n = seg * 2u + k + 1u;
+            memset(payload, (uint8_t)n, sizeof payload);
+            CHECK(mm_buffered_append(bja, MM_KIND_DATA, n * 100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+        }
+        CHECK(mm_buffered_flush(bja) == MM_JOURNAL_OK);
+    }
+    /* Confirm through 4 and reclaim segments 1..2 and 3..4. */
+    mm_receipt r4 = {cfg.stream, cfg.role, cfg.issuer, cfg.destination, 4u};
+    CHECK(mm_journal_confirm(ja, &r4) == MM_JOURNAL_OK);
+    CHECK(mm_journal_reclaim(ja) == MM_JOURNAL_OK);
+
+    /* Probing from = 1 (<= confirmed = 4) when 1..4 are reclaimed must NOT return BUSY! */
+    uint64_t dstart = 0;
+    CHECK(mm_journal_delivery_start(ja, 1u, &dstart) == MM_JOURNAL_OK);
+    CHECK(dstart == 5u);
+    CHECK(mm_buffered_flush(bja) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(ja) == 8u);
+
+    mm_buffered_close(bja);
+    mm_journal_close(ja);
+    cleanup_test_dir(dir_a);
+
+    /* Case B: partially confirmed missing range [1..4] with confirmed = 2, and a committed
+     * MM_LOSS_EVICTED(3..4) already on disk at seq 9 (last_evict_first = 3 > from = 1). */
+    char dir_b[128] = "/tmp/mm-buf-pcB-XXXXXX";
+    CHECK(mkdtemp(dir_b) != NULL);
+
+    countdown_space cs = {.low_remaining = 0};
+    mm_multi_options mopt_b = {
+        .media = {
+            {.dir = dir_b, .segment_bytes = 512, .min_free_percent = 25,
+             .expected = true, .free_space = countdown_free_space, .ctx = &cs},
+        },
+        .medium_count = 1,
+        .emit_gap_loss = true,
+    };
+    cfg.stream.origin = 507;
+    mm_journal *jb = NULL;
+    CHECK(mm_journal_open_multi(&jb, &cfg, &mopt_b) == MM_JOURNAL_OK);
+    mm_buffered_journal *bjb = NULL;
+    CHECK(mm_buffered_open(&bjb, jb, &bopt) == MM_JOURNAL_OK);
+
+    for (uint64_t seg = 0; seg < 3u; seg++) {
+        for (uint64_t k = 0; k < 2u; k++) {
+            uint64_t n = seg * 2u + k + 1u;
+            memset(payload, (uint8_t)n, sizeof payload);
+            CHECK(mm_buffered_append(bjb, MM_KIND_DATA, n * 100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+        }
+        CHECK(mm_buffered_flush(bjb) == MM_JOURNAL_OK);
+    }
+    /* Confirm 1..2, then retire 1..2 and 3..4 while flushing 7..8 -> pending is (3..4). */
+    mm_receipt r2 = {cfg.stream, cfg.role, cfg.issuer, cfg.destination, 2u};
+    CHECK(mm_journal_confirm(jb, &r2) == MM_JOURNAL_OK);
+    for (uint64_t n = 7u; n <= 8u; n++) {
+        memset(payload, (uint8_t)n, sizeof payload);
+        CHECK(mm_buffered_append(bjb, MM_KIND_DATA, n * 100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    }
+    cs.low_remaining = 2;
+    CHECK(mm_buffered_flush(bjb) == MM_JOURNAL_OK);
+    /* Materialize MM_LOSS_EVICTED(3..4) at seq 9 (and DATA at seq 10). */
+    memset(payload, 0x99, sizeof payload);
+    CHECK(mm_buffered_append(bjb, MM_KIND_DATA, 900u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bjb) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(jb) == 10u);
+
+    /* Now probe from = 1 (<= confirmed = 2, while last_evict_first = 3 > 1):
+     * must return OK with dstart = 9 and NOT republish a duplicate eviction! */
+    CHECK(mm_journal_delivery_start(jb, 1u, &dstart) == MM_JOURNAL_OK);
+    CHECK(dstart == 9u);
+    CHECK(mm_buffered_flush(bjb) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(jb) == 10u);
+
+    /* Next append must advance high by only 1 (seq 11 = DATA, no duplicate LOSS). */
+    memset(payload, 0xAA, sizeof payload);
+    CHECK(mm_buffered_append(bjb, MM_KIND_DATA, 1100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bjb) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(jb) == 11u);
+
+    mm_buffered_close(bjb);
+    mm_journal_close(jb);
+    cleanup_test_dir(dir_b);
+    return 0;
+}
+
+static int test_buffered_two_medium_disjoint_retire_and_primary_through(void)
+{
+    /* Part A: SD holds 1..2, 5..6, 7..8; Flash holds 3..4 (retained & unconfirmed).
+     * Retiring SD 1..2 and 5..6 in one rollover must keep (1..2) and (5..6) separate
+     * and never falsely evict Flash's 3..4! */
+    char sd_dir[128] = "/tmp/mm-buf-2m-sd-XXXXXX";
+    char fl_dir[128] = "/tmp/mm-buf-2m-fl-XXXXXX";
+    char ds_dir[128] = "/tmp/mm-buf-2m-ds-XXXXXX";
+    CHECK(mkdtemp(sd_dir) && mkdtemp(fl_dir) && mkdtemp(ds_dir));
+
+    const char *key = "sensor\x1f" "2m\x1f" "loc";
+    mm_journal_config cfg = {
+        .stream = {508, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    uint64_t cid = mm_card_id(0x03, 0x33333333u, 0x1A2);
+    countdown_space sd_cs = {.low_remaining = 0};
+    countdown_space fl_cs = {.low_remaining = 0};
+    mm_multi_options mopt = {
+        .media = {
+            {.dir = sd_dir, .segment_bytes = 512, .min_free_percent = 25,
+             .expected = true, .card_id = cid, .free_space = countdown_free_space, .ctx = &sd_cs},
+            {.dir = fl_dir, .segment_bytes = 512, .min_free_percent = 25,
+             .expected = true, .free_space = countdown_free_space, .ctx = &fl_cs},
+        },
+        .medium_count = 2,
+        .failover_threshold = 3,
+        .emit_gap_loss = true,
+    };
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &mopt) == MM_JOURNAL_OK);
+
+    uint8_t ring[4096];
+    mm_buffered_options bopt = {
+        .ring_buf = ring,
+        .ring_capacity = sizeof ring,
+        .high_water_percent = 90,
+    };
+    mm_buffered_journal *bj = NULL;
+    CHECK(mm_buffered_open(&bj, j, &bopt) == MM_JOURNAL_OK);
+
+    uint8_t payload[200];
+    bool need_flush = false;
+
+    /* 1) Write seqs 1..2 on SD. */
+    for (uint64_t n = 1u; n <= 2u; n++) {
+        memset(payload, (uint8_t)(0x10u + n), sizeof payload);
+        CHECK(mm_buffered_append(bj, MM_KIND_DATA, n * 100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    }
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+
+    /* 2) Fail over to Flash and write seqs 3..4 on Flash. */
+    barrier_ctl bc = {.fail_remaining = 3};
+    mm_journal_set_barrier(j, fail_barrier, &bc);
+    for (uint64_t n = 3u; n <= 4u; n++) {
+        memset(payload, (uint8_t)(0x10u + n), sizeof payload);
+        CHECK(mm_buffered_append(bj, MM_KIND_DATA, n * 100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    }
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_IO);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_IO);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK); /* 3rd strike fails over to Flash & commits 3..4 */
+    mm_multi_stats mst;
+    CHECK(mm_journal_multi_stats(j, &mst) && mst.active_medium == 1u);
+
+    /* 3) Trust & remount SD, write seqs 5..6 and 7..8 on SD (SD segments: 1..2, 5..6, 7..8). */
+    CHECK(mm_journal_trust_primary(j));
+    CHECK(mm_journal_mount_primary(j, sd_dir, cid, countdown_free_space, &sd_cs) == MM_MOUNT_JOURNAL);
+    for (uint64_t seg = 0; seg < 2u; seg++) {
+        for (uint64_t k = 0; k < 2u; k++) {
+            uint64_t n = 5u + seg * 2u + k;
+            memset(payload, (uint8_t)(0x10u + n), sizeof payload);
+            CHECK(mm_buffered_append(bj, MM_KIND_DATA, n * 100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+        }
+        CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    }
+    CHECK(mm_journal_high(j) == 8u);
+
+    /* 4) Drop SD free space so SD retires BOTH 1..2 AND 5..6 during flush of 9..10,
+     *    while Flash STILL holds unconfirmed 3..4 in between! */
+    for (uint64_t n = 9u; n <= 10u; n++) {
+        memset(payload, (uint8_t)(0x10u + n), sizeof payload);
+        CHECK(mm_buffered_append(bj, MM_KIND_DATA, n * 100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    }
+    sd_cs.low_remaining = 2;
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_multi_stats(j, &mst) && mst.retired_segments == 2u);
+
+    /* Idle flush materializes BOTH disjoint eviction markers (1..2) and (5..6) separately! */
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 12u);
+
+    /* Deliver through strict receiver and verify BOTH eviction records AND retained Flash 3..4! */
+    mm_journal_config dcfg = cfg;
+    dcfg.mode = MM_JOURNAL_RECEIVER;
+    mm_journal *dest = NULL;
+    CHECK(mm_journal_open(&dest, ds_dir, &dcfg, true) == MM_JOURNAL_OK);
+
+    strict_drain_ctx sc = {dest, 508, 0, 0, true};
+    uint8_t batch_buf[4096];
+    mm_send_result sr = {0};
+    CHECK(mm_send_window(j, 5460545, strict_drain_exchange, &sc, batch_buf, sizeof batch_buf, 16, &sr) == MM_JOURNAL_OK);
+    CHECK(sc.monotone_ok && sr.through == 12u && mm_journal_prefix(dest) == 12u);
+
+    /* Verify 11 is MM_LOSS_EVICTED(1..2), 12 is MM_LOSS_EVICTED(5..6), and 3..4 are intact DATA! */
+    uint8_t wire[300];
+    size_t used = 0;
+    mm_record rec;
+    size_t consumed = 0;
+    mm_loss loss;
+    CHECK(mm_journal_read(dest, 11u, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+    CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK && rec.kind == MM_KIND_LOSS);
+    CHECK(mm_loss_decode(rec.payload, rec.len, rec.seq, &loss) == MM_OK);
+    CHECK(loss.kind == MM_LOSS_EVICTED && loss.first == 1u && loss.last == 2u);
+
+    CHECK(mm_journal_read(dest, 12u, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+    CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK && rec.kind == MM_KIND_LOSS);
+    CHECK(mm_loss_decode(rec.payload, rec.len, rec.seq, &loss) == MM_OK);
+    CHECK(loss.kind == MM_LOSS_EVICTED && loss.first == 5u && loss.last == 6u);
+
+    for (uint64_t s = 3u; s <= 4u; s++) {
+        CHECK(mm_journal_read(dest, s, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+        CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK && rec.kind == MM_KIND_DATA && rec.seq == s);
+        CHECK(rec.len == sizeof payload && ((const uint8_t *)rec.payload)[0] == (uint8_t)(0x10u + s));
+    }
+
+    mm_journal_close(dest);
+    mm_buffered_close(bj);
+    mm_journal_close(j);
+    cleanup_test_dir(sd_dir);
+    cleanup_test_dir(fl_dir);
+    cleanup_test_dir(ds_dir);
+
+    /* Part B: primary_through guard on held-off SD.
+     * Held-off SD has a stale segment with first_seq = 5 (> primary_through = 2),
+     * while Flash retires 3..4 and then 5..6, 7..8. Because SD's oldest_seq (5) >
+     * primary_through (2), SD is NOT readable at 5 and must NOT raise ev_first to 7. */
+    char sd_dir_b[128] = "/tmp/mm-buf-pt-sd-XXXXXX";
+    char fl_dir_b[128] = "/tmp/mm-buf-pt-fl-XXXXXX";
+    CHECK(mkdtemp(sd_dir_b) && mkdtemp(fl_dir_b));
+
+    cfg.stream.origin = 509;
+    uint64_t bad_cid = mm_card_id(0x03, 0x44444444u, 0x1A2);
+    countdown_space fl_cs_b = {.low_remaining = 0};
+    mm_multi_options mopt_b = {
+        .media = {
+            {.dir = sd_dir_b, .segment_bytes = 512, .expected = true, .card_id = bad_cid},
+            {.dir = fl_dir_b, .segment_bytes = 512, .min_free_percent = 25,
+             .expected = true, .free_space = countdown_free_space, .ctx = &fl_cs_b},
+        },
+        .medium_count = 2,
+        .failover_threshold = 3,
+        .emit_gap_loss = true,
+    };
+    mm_journal *jb = NULL;
+    CHECK(mm_journal_open_multi(&jb, &cfg, &mopt_b) == MM_JOURNAL_OK);
+    mm_buffered_journal *bjb = NULL;
+    CHECK(mm_buffered_open(&bjb, jb, &bopt) == MM_JOURNAL_OK);
+
+    /* Fail over immediately on SD (primary_through = 0, sd_bad = bad_cid), write 1..2 on Flash. */
+    barrier_ctl bcb = {.fail_remaining = 3};
+    mm_journal_set_barrier(jb, fail_barrier, &bcb);
+    for (uint64_t n = 1u; n <= 2u; n++) {
+        memset(payload, (uint8_t)n, sizeof payload);
+        CHECK(mm_buffered_append(bjb, MM_KIND_DATA, n * 100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    }
+    CHECK(mm_buffered_flush(bjb) == MM_JOURNAL_IO);
+    CHECK(mm_buffered_flush(bjb) == MM_JOURNAL_IO);
+    CHECK(mm_buffered_flush(bjb) == MM_JOURNAL_OK);
+
+    /* Plant a stale segment 0000000000000005.mms on SD and remount the bad card ->
+     * MM_MOUNT_HOLD_OFF sets primary_through = high (2), so SD.oldest_seqs[0] == 5 > 2! */
+    uint64_t unacked = 0;
+    CHECK(mm_journal_eject_primary(jb, true, &unacked) == MM_EJECT_EJECTED);
+    char stale_seg[256];
+    CHECK(snprintf(stale_seg, sizeof stale_seg, "%s/0000000000000005.mms", sd_dir_b) < (int)sizeof stale_seg);
+    FILE *sf = fopen(stale_seg, "wb");
+    CHECK(sf != NULL);
+    uint8_t shdr[MM_SEGMENT_HEADER_MAX];
+    size_t shlen = mm_segment_header(shdr, sizeof shdr, key, strlen(key), 5u, 1u);
+    CHECK(shlen > 0u && fwrite(shdr, 1u, shlen, sf) == shlen);
+    fclose(sf);
+    CHECK(mm_journal_mount_primary(jb, sd_dir_b, bad_cid, NULL, NULL) == MM_MOUNT_HOLD_OFF);
+    CHECK(mm_journal_multi_stats(jb, &mst) && mst.primary_held_off && mst.primary_through == 2u);
+
+    /* Write segments 3..4, 5..6, 7..8 on Flash. */
+    for (uint64_t seg = 1u; seg <= 3u; seg++) {
+        for (uint64_t k = 0; k < 2u; k++) {
+            uint64_t n = seg * 2u + k + 1u;
+            memset(payload, (uint8_t)n, sizeof payload);
+            CHECK(mm_buffered_append(bjb, MM_KIND_DATA, n * 100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+        }
+        CHECK(mm_buffered_flush(bjb) == MM_JOURNAL_OK);
+    }
+
+    /* Confirm 1..2, then retire Flash 1..2, 3..4, 5..6 (3 segments) during flush of 9..10.
+     * Next, retire 7..8 on another flush. Even though SD has stale 0000000000000005.mms,
+     * primary_through == 2 < 5, so Flash retiring 7..8 must emit MM_LOSS_EVICTED(3..8)
+     * (subsuming 3..6), NOT (7..8)! */
+    mm_receipt rb2 = {cfg.stream, cfg.role, cfg.issuer, cfg.destination, 2u};
+    CHECK(mm_journal_confirm(jb, &rb2) == MM_JOURNAL_OK);
+    for (uint64_t n = 9u; n <= 10u; n++) {
+        memset(payload, (uint8_t)n, sizeof payload);
+        CHECK(mm_buffered_append(bjb, MM_KIND_DATA, n * 100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    }
+    fl_cs_b.low_remaining = 3;
+    CHECK(mm_buffered_flush(bjb) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bjb) == MM_JOURNAL_OK); /* emits MM_LOSS_EVICTED(3..6) at seq 11 */
+
+    for (uint64_t n = 12u; n <= 13u; n++) {
+        memset(payload, (uint8_t)n, sizeof payload);
+        CHECK(mm_buffered_append(bjb, MM_KIND_DATA, n * 100u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    }
+    fl_cs_b.low_remaining = 1; /* retires Flash 7..8 (oldest=7 > SD's stale 5 > primary_through=2) */
+    CHECK(mm_buffered_flush(bjb) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bjb) == MM_JOURNAL_OK); /* emits MM_LOSS_EVICTED(3..8) at seq 14 */
+    CHECK(mm_journal_high(jb) == 14u);
+
+    CHECK(mm_journal_read(jb, 14u, wire, sizeof wire, &used) == MM_JOURNAL_OK);
+    CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK && rec.kind == MM_KIND_LOSS);
+    CHECK(mm_loss_decode(rec.payload, rec.len, rec.seq, &loss) == MM_OK);
+    CHECK(loss.kind == MM_LOSS_EVICTED && loss.first == 3u && loss.last == 8u);
+
+    mm_buffered_close(bjb);
+    mm_journal_close(jb);
+    cleanup_test_dir(sd_dir_b);
+    cleanup_test_dir(fl_dir_b);
+    return 0;
+}
+
+static int test_buffered_blocks_direct_journal_append(void)
+{
+    char dir[128] = "/tmp/mm-buf-blk-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+
+    const char *key = "sensor\x1f" "blk\x1f" "loc";
+    mm_journal_config cfg = {
+        .stream = {510, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    mm_multi_options mopt = {
+        .media = {{.dir = dir, .segment_bytes = 4096, .expected = true}},
+        .medium_count = 1,
+        .emit_gap_loss = true,
+    };
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &mopt) == MM_JOURNAL_OK);
+
+    uint8_t ring[512];
+    mm_buffered_options bopt = {.ring_buf = ring, .ring_capacity = sizeof ring};
+    mm_buffered_journal *bj = NULL;
+    CHECK(mm_buffered_open(&bj, j, &bopt) == MM_JOURNAL_OK);
+
+    uint8_t p[16] = {1, 2, 3};
+    uint64_t seq = 99u;
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 100u, 1, p, sizeof p, &seq) == MM_JOURNAL_BUSY);
+    CHECK(seq == 0u);
+
+    mm_sample row = {.kind = MM_KIND_DATA, .mono_us = 200u, .boot = 1, .payload = p, .len = sizeof p};
+    seq = 99u;
+    CHECK(mm_journal_append_group(j, &row, 1u, &seq) == MM_JOURNAL_BUSY);
+    CHECK(seq == 0u);
+    CHECK(mm_journal_high(j) == 0u);
+
+    /* Closing bj releases ownership and re-enables direct unbuffered appends. */
+    mm_buffered_close(bj);
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 300u, 1, p, sizeof p, &seq) == MM_JOURNAL_OK);
+    CHECK(seq == 1u && mm_journal_high(j) == 1u);
+
+    mm_journal_close(j);
+    cleanup_test_dir(dir);
+    return 0;
+}
+
 int main(void)
 {
     if (test_buffered_visibility_failover_and_lte_limit() != 0) return 1;
@@ -1142,5 +1709,9 @@ int main(void)
     if (test_buffered_eviction_interleaving_strict_receiver() != 0) return 1;
     if (test_buffered_inflight_multichunk_retire_and_coalesce() != 0) return 1;
     if (test_buffered_pending_eviction_survives_reboot() != 0) return 1;
+    if (test_buffered_idle_producer_eviction_drains() != 0) return 1;
+    if (test_buffered_probe_next_confirmed_cases() != 0) return 1;
+    if (test_buffered_two_medium_disjoint_retire_and_primary_through() != 0) return 1;
+    if (test_buffered_blocks_direct_journal_append() != 0) return 1;
     return 0;
 }
