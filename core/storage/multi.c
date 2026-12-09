@@ -51,6 +51,13 @@ _Static_assert(offsetof(reader_impl, j) == 0u,
                "reader_impl must start with mm_journal pointer");
 
 typedef struct {
+    mm_yield_fn fn;
+    void *ctx;
+    uint32_t items;
+    size_t bytes;
+} yield_state;
+
+typedef struct {
     char *dir;
     size_t segment_bytes;
     uint8_t min_free_percent;
@@ -118,42 +125,41 @@ struct mm_multi {
     mm_journal_barrier barrier;
     void *barrier_ctx;
 
-    mm_yield_fn yield_fn;
-    void *yield_ctx;
-    uint32_t yield_items;
-    size_t yield_bytes;
+    yield_state yield;
     uint8_t scan_buf[MULTI_SCAN_BUF_SIZE];
 };
 
-typedef struct {
-    mm_yield_fn fn;
-    void *ctx;
-    uint32_t items;
-    size_t bytes;
-} yield_state;
+static void yield_fire(yield_state *y)
+{
+    y->items = 0u;
+    y->bytes = 0u;
+    y->fn(y->ctx);
+}
 
 static void yield_account(yield_state *y, uint32_t items, size_t bytes)
 {
     if (!y->fn) return;
     y->items += items;
     y->bytes += bytes;
-    if (y->items >= MM_MULTI_YIELD_RECORDS || y->bytes >= MM_MULTI_YIELD_BYTES) {
-        y->items = 0u;
-        y->bytes = 0u;
-        y->fn(y->ctx);
-    }
+    if (y->items >= MM_MULTI_YIELD_RECORDS || y->bytes >= MM_MULTI_YIELD_BYTES)
+        yield_fire(y);
+}
+
+static void yield_before_read(yield_state *y, size_t want_bytes)
+{
+    if (!y->fn) return;
+    if (y->bytes > 0u && want_bytes > MM_MULTI_YIELD_BYTES - y->bytes)
+        yield_fire(y);
 }
 
 static void multi_yield(mm_multi *m, uint32_t items, size_t bytes)
 {
-    if (!m || !m->yield_fn) return;
-    m->yield_items += items;
-    m->yield_bytes += bytes;
-    if (m->yield_items >= MM_MULTI_YIELD_RECORDS || m->yield_bytes >= MM_MULTI_YIELD_BYTES) {
-        m->yield_items = 0u;
-        m->yield_bytes = 0u;
-        m->yield_fn(m->yield_ctx);
-    }
+    if (m) yield_account(&m->yield, items, bytes);
+}
+
+static void multi_yield_before_read(mm_multi *m, size_t want_bytes)
+{
+    if (m) yield_before_read(&m->yield, want_bytes);
 }
 
 uint64_t mm_card_id(int mfg_id, uint32_t serial, int date)
@@ -323,6 +329,7 @@ static bool scan_segment_file(mm_multi *m, const char *path, const char *expect_
 
     uint8_t *buf = m->scan_buf;
     const size_t buf_cap = sizeof m->scan_buf;
+    multi_yield_before_read(m, buf_cap);
     size_t buf_len = fread(buf, 1u, buf_cap, f);
     if (ferror(f)) { fclose(f); return false; }
     if (buf_len > 0u) multi_yield(m, 0u, buf_len);
@@ -347,7 +354,9 @@ static bool scan_segment_file(mm_multi *m, const char *path, const char *expect_
             if (avail > 0u && buf_off > 0u) memmove(buf, buf + buf_off, avail);
             buf_off = 0u;
             buf_len = avail;
-            size_t got = fread(buf + buf_len, 1u, buf_cap - buf_len, f);
+            size_t want = buf_cap - buf_len;
+            multi_yield_before_read(m, want);
+            size_t got = fread(buf + buf_len, 1u, want, f);
             if (ferror(f)) break;
             buf_len += got;
             if (got > 0u) multi_yield(m, 0u, got);
@@ -371,6 +380,7 @@ static bool scan_segment_file(mm_multi *m, const char *path, const char *expect_
         bool read_ok = true;
         while (rem) {
             if (buf_off == buf_len) {
+                multi_yield_before_read(m, buf_cap);
                 size_t got = fread(buf, 1u, buf_cap, f);
                 if (ferror(f) || got == 0u) { read_ok = false; break; }
                 buf_off = 0u;
@@ -800,6 +810,7 @@ static mm_journal_status seek_record_stream(mm_multi *m, FILE *f, long *file_pos
         if (!probe_only && target == cur->passed_seq) {
             long rec_start = *file_pos;
             uint8_t rh[MM_RECORD_HEADER_SIZE];
+            multi_yield_before_read(m, sizeof rh);
             size_t got_rh = fread(rh, 1u, sizeof rh, f);
             if (got_rh != sizeof rh) {
                 if (ferror(f)) {
@@ -812,6 +823,7 @@ static mm_journal_status seek_record_stream(mm_multi *m, FILE *f, long *file_pos
                 return MM_JOURNAL_NOT_FOUND;
             }
             *file_pos = rec_start + (long)sizeof rh;
+            multi_yield(m, 0u, sizeof rh);
             if (rh[0] != 'M' || rh[1] != 'R' || rh[2] != MM_WIRE_VERSION)
                 return MM_JOURNAL_NOT_FOUND;
             uint32_t plen = mm_get32(rh + 4);
@@ -832,9 +844,13 @@ static mm_journal_status seek_record_stream(mm_multi *m, FILE *f, long *file_pos
                     return MM_JOURNAL_TOO_SMALL;
                 }
                 memcpy(out, rh, sizeof rh);
-                if (plen) {
-                    size_t got_p = fread(out + sizeof rh, 1u, plen, f);
-                    if (got_p != plen) {
+                size_t copied = sizeof rh;
+                size_t rem = plen;
+                while (rem > 0u) {
+                    size_t chunk = rem < buf_cap ? rem : buf_cap;
+                    multi_yield_before_read(m, chunk);
+                    size_t got_p = fread(out + copied, 1u, chunk, f);
+                    if (got_p != chunk) {
                         if (ferror(f)) {
                             *io_err = true;
                             *file_pos = -1;
@@ -843,14 +859,18 @@ static mm_journal_status seek_record_stream(mm_multi *m, FILE *f, long *file_pos
                         }
                         return MM_JOURNAL_NOT_FOUND;
                     }
-                    *file_pos += (long)plen;
+                    *file_pos += (long)chunk;
+                    copied += chunk;
+                    rem -= chunk;
+                    multi_yield(m, 0u, chunk);
                 }
                 mm_record dec;
                 size_t consumed = 0;
                 if (mm_record_decode(out, total, &dec, &consumed) != MM_OK || consumed != total)
                     return MM_JOURNAL_NOT_FOUND;
+                if (feof(f)) clearerr(f);
                 cursor_set(cur, seg_first, next_seg_first, *file_pos, seq + 1u);
-                multi_yield(m, 1u, total);
+                multi_yield(m, 1u, 0u);
                 return MM_JOURNAL_OK;
             }
             /* Warm cursor unexpectedly behind target: skip payload and fall into bulk scan. */
@@ -862,7 +882,7 @@ static mm_journal_status seek_record_stream(mm_multi *m, FILE *f, long *file_pos
             *file_pos += (long)plen;
             pos = *file_pos;
             passed = seq + 1u;
-            multi_yield(m, 1u, total);
+            multi_yield(m, 1u, (size_t)plen);
         }
         buf_base = pos;
     } else {
@@ -874,6 +894,7 @@ static mm_journal_status seek_record_stream(mm_multi *m, FILE *f, long *file_pos
             }
             *file_pos = 0;
         }
+        multi_yield_before_read(m, buf_cap);
         size_t n = fread(buf, 1u, buf_cap, f);
         if (ferror(f)) {
             *file_pos = -1;
@@ -901,7 +922,9 @@ static mm_journal_status seek_record_stream(mm_multi *m, FILE *f, long *file_pos
             buf_base = rec_start;
             buf_off = 0u;
             buf_len = avail;
-            size_t got = fread(buf + buf_len, 1u, buf_cap - buf_len, f);
+            size_t want = buf_cap - buf_len;
+            multi_yield_before_read(m, want);
+            size_t got = fread(buf + buf_len, 1u, want, f);
             if (ferror(f)) {
                 *io_err = true;
                 *file_pos = -1;
@@ -935,6 +958,7 @@ static mm_journal_status seek_record_stream(mm_multi *m, FILE *f, long *file_pos
                 if (skip < buf_cap) {
                     /* Refill sequentially instead of fseek so small payloads stay zero-seek. */
                     buf_base += (long)buf_len;
+                    multi_yield_before_read(m, buf_cap);
                     size_t got = fread(buf, 1u, buf_cap, f);
                     if (ferror(f)) {
                         *io_err = true;
@@ -995,27 +1019,38 @@ static mm_journal_status seek_record_stream(mm_multi *m, FILE *f, long *file_pos
                     return MM_JOURNAL_IO;
                 }
                 *file_pos = end_pos;
+            } else if (feof(f)) {
+                /* Bulk read may have reached EOF; clear sticky EOF before keeping f open. */
+                clearerr(f);
             }
         } else {
             memcpy(out, rh, avail);
+            size_t copied = avail;
             size_t rem = total - avail;
-            size_t got_rem = fread(out + avail, 1u, rem, f);
-            if (got_rem != rem) {
-                if (ferror(f)) {
-                    *io_err = true;
-                    *file_pos = -1;
-                } else {
-                    *file_pos += (long)got_rem;
+            while (rem > 0u) {
+                size_t chunk = rem < buf_cap ? rem : buf_cap;
+                multi_yield_before_read(m, chunk);
+                size_t got_rem = fread(out + copied, 1u, chunk, f);
+                if (got_rem != chunk) {
+                    if (ferror(f)) {
+                        *io_err = true;
+                        *file_pos = -1;
+                    } else {
+                        *file_pos += (long)got_rem;
+                    }
+                    return MM_JOURNAL_NOT_FOUND;
                 }
-                return MM_JOURNAL_NOT_FOUND;
+                *file_pos += (long)chunk;
+                copied += chunk;
+                rem -= chunk;
+                multi_yield(m, 0u, chunk);
             }
-            *file_pos += (long)rem;
-            multi_yield(m, 0u, rem);
         }
         mm_record dec;
         size_t consumed = 0;
         if (mm_record_decode(out, total, &dec, &consumed) != MM_OK || consumed != total)
             return MM_JOURNAL_NOT_FOUND;
+        if (feof(f)) clearerr(f);
         cursor_set(cur, seg_first, next_seg_first, *file_pos, seq + 1u);
         return MM_JOURNAL_OK;
     }
@@ -1563,7 +1598,7 @@ bool mm_multi_usage_get(const mm_multi *m, size_t medium_index, mm_multi_usage *
     DIR *d = opendir(med->dir);
     if (!d) return false;
     *out = (mm_multi_usage){0};
-    yield_state ys = {.fn = m->yield_fn, .ctx = m->yield_ctx};
+    yield_state ys = {.fn = m->yield.fn, .ctx = m->yield.ctx};
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
         yield_account(&ys, 1u, 0u);
@@ -1615,8 +1650,8 @@ mm_journal_status mm_multi_open(mm_multi **out, const mm_journal_config *config,
     m->failover_threshold = options->failover_threshold ? options->failover_threshold : 3u;
     m->skip_waits = options->skip_waits ? options->skip_waits : 3u;
     m->emit_gap_loss = options->emit_gap_loss;
-    m->yield_fn = options->yield_fn;
-    m->yield_ctx = options->yield_ctx;
+    m->yield.fn = options->yield_fn;
+    m->yield.ctx = options->yield_ctx;
     m->primary_through = UINT64_MAX;
 
     for (size_t i = 0; i < options->medium_count; i++) {

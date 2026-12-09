@@ -47,8 +47,6 @@ typedef struct {
     uint64_t calls;
     uint64_t last_fread_bytes;
     uint64_t max_bytes_between;
-    uint64_t last_fread_calls;
-    uint64_t max_reads_between;
 } yield_tracker;
 
 static bool g_counting = false;
@@ -70,7 +68,6 @@ static void yield_track_begin(yield_tracker *yt)
 {
     *yt = (yield_tracker){
         .last_fread_bytes = g_counts.fread_bytes,
-        .last_fread_calls = g_counts.fread_calls,
     };
 }
 
@@ -80,20 +77,15 @@ static void yield_track_cb(void *ctx)
     yt->calls++;
     if (g_counting) {
         uint64_t db = g_counts.fread_bytes - yt->last_fread_bytes;
-        uint64_t dr = g_counts.fread_calls - yt->last_fread_calls;
         if (db > yt->max_bytes_between) yt->max_bytes_between = db;
-        if (dr > yt->max_reads_between) yt->max_reads_between = dr;
         yt->last_fread_bytes = g_counts.fread_bytes;
-        yt->last_fread_calls = g_counts.fread_calls;
     }
 }
 
 static void yield_track_finish(yield_tracker *yt)
 {
     uint64_t db = g_counts.fread_bytes - yt->last_fread_bytes;
-    uint64_t dr = g_counts.fread_calls - yt->last_fread_calls;
     if (db > yt->max_bytes_between) yt->max_bytes_between = db;
-    if (dr > yt->max_reads_between) yt->max_reads_between = dr;
 }
 
 DIR *__wrap_opendir(const char *name)
@@ -361,6 +353,7 @@ int main(void)
     char dir[128] = "/tmp/mm-multi-scale-XXXXXX";
     char dest_dir[128] = "";
     char cold_dir[128] = "";
+    char med_dir[128] = "";
     mm_journal *j = NULL;
     mm_journal *dest = NULL;
     mm_journal *cold_j = NULL;
@@ -812,8 +805,8 @@ int main(void)
     /* 8) Cold seek over ~11,000 small records (7 B payloads) in one segment:
      *    proves bulk scanning (fread count O(bytes / buf), near-zero fseek) and
      *    verifies the cooperative yield callback interval bound. */
-    vfs_counts c_cold_probe = {0}, c_cold_read = {0};
-    yield_tracker yt_cold_probe = {0}, yt_cold_read = {0}, yt_cross_seg = {0};
+    vfs_counts c_cold_probe = {0}, c_cold_read = {0}, c_med_probe = {0};
+    yield_tracker yt_cold_probe = {0}, yt_cold_read = {0}, yt_med_probe = {0}, yt_cross_seg = {0};
     {
         char cold_tmpl[128] = "/tmp/mm-multi-cold-XXXXXX";
         CHECK(mkdtemp(cold_tmpl) != NULL);
@@ -880,7 +873,8 @@ int main(void)
         /* 10,900 * 39 B ~= 425 KiB -> ~105 x 4 KiB reads, far below 11,000 per-record calls. */
         CHECK(c_cold_probe.fread_calls > 0u && c_cold_probe.fread_calls <= 200u);
         CHECK(c_cold_probe.fseek_calls <= 4u);
-        CHECK(yt_cold_probe.calls >= (seek_target - 1u) / MM_MULTI_YIELD_RECORDS - 1u);
+        CHECK(yt_cold_probe.calls >= (seek_target - 1u) / MM_MULTI_YIELD_RECORDS);
+        CHECK((seek_target - 1u) / yt_cold_probe.calls <= MM_MULTI_YIELD_RECORDS);
         CHECK(yt_cold_probe.max_bytes_between <= MM_MULTI_YIELD_BYTES);
 
         /* Follow the cold probe with sequential reader reads through the end of the segment. */
@@ -913,12 +907,59 @@ int main(void)
         CHECK(r_st == MM_JOURNAL_OK);
         CHECK(c_cold_read.fread_calls > 0u && c_cold_read.fread_calls <= 200u);
         CHECK(c_cold_read.fseek_calls <= 4u);
-        CHECK(yt_cold_read.calls >= (seek_target + 49u) / MM_MULTI_YIELD_RECORDS - 1u);
+        CHECK(yt_cold_read.calls >= (seek_target + 49u) / MM_MULTI_YIELD_RECORDS);
+        CHECK((seek_target + 49u) / yt_cold_read.calls <= MM_MULTI_YIELD_RECORDS);
         CHECK(yt_cold_read.max_bytes_between <= MM_MULTI_YIELD_BYTES);
         mm_record dec;
         size_t consumed = 0;
         CHECK(mm_record_decode(rec_buf, cold_len, &dec, &consumed) == MM_OK &&
               dec.seq == seek_target + 50u && dec.len == tiny_len);
+        mm_journal_close(cold_j);
+        cold_j = NULL;
+
+        /* Medium-payload (~415 B record: 32 B header + 383 B payload) cold seek exercises
+         * header-straddle refills and enforces strict <= MM_MULTI_YIELD_BYTES between yields. */
+        char med_tmpl[128] = "/tmp/mm-multi-med-XXXXXX";
+        CHECK(mkdtemp(med_tmpl) != NULL);
+        memcpy(med_dir, med_tmpl, sizeof med_dir);
+
+        const uint32_t med_records = 500u;
+        const uint32_t med_plen = 383u; /* 32 + 383 = 415 B/record (~39 records per 16 KiB) */
+        const uint64_t med_target = 480u;
+        mm_multi_options med_opt = {
+            .media = {
+                {.dir = med_dir, .segment_bytes = 256u * 1024u, .expected = true},
+            },
+            .medium_count = 1u,
+            .yield_fn = yield_track_cb,
+            .yield_ctx = &yt_med_probe,
+        };
+        CHECK(mm_journal_open_multi(&cold_j, &cold_cfg, &med_opt) == MM_JOURNAL_OK);
+        uint8_t med_payload[383];
+        for (uint32_t i = 0; i < med_records; i++) {
+            uint64_t seq = (uint64_t)(i + 1u);
+            memset(med_payload, (int)((seq * 19u) & 0xFFu), sizeof med_payload);
+            uint64_t out_seq = 0;
+            CHECK(mm_journal_append(cold_j, MM_KIND_DATA, seq * 100u, 1u,
+                                    med_payload, med_plen, &out_seq) == MM_JOURNAL_OK);
+            CHECK(out_seq == seq);
+        }
+        mm_journal_close(cold_j);
+        cold_j = NULL;
+
+        CHECK(mm_journal_open_multi(&cold_j, &cold_cfg, &med_opt) == MM_JOURNAL_OK);
+        uint64_t med_found = 0;
+        vfs_begin();
+        yield_track_begin(&yt_med_probe);
+        mm_journal_status mp_st = mm_journal_delivery_start(cold_j, med_target, &med_found);
+        yield_track_finish(&yt_med_probe);
+        c_med_probe = vfs_end();
+        CHECK(mp_st == MM_JOURNAL_OK && med_found == med_target);
+        CHECK(c_med_probe.fread_calls > 0u && c_med_probe.fread_calls <= 64u);
+        CHECK(c_med_probe.fseek_calls == 0u);
+        CHECK(yt_med_probe.calls >= (med_target * (MM_RECORD_HEADER_SIZE + med_plen)) / MM_MULTI_YIELD_BYTES);
+        CHECK((med_target - 1u) / yt_med_probe.calls <= MM_MULTI_YIELD_RECORDS);
+        CHECK(yt_med_probe.max_bytes_between <= MM_MULTI_YIELD_BYTES);
         mm_journal_close(cold_j);
         cold_j = NULL;
 
@@ -938,6 +979,27 @@ int main(void)
         CHECK(next_found == reader_seg_a_first + 500u);
         CHECK(yt_cross_seg.calls > 0u);
         CHECK(yt_cross_seg.max_bytes_between <= MM_MULTI_YIELD_BYTES);
+
+        /* Cold read of a 65,000 B record (matched-record tail >> 4 KiB scan_buf) must
+         * stream in <= 4 KiB chunks so bytes read between yields stay <= MM_MULTI_YIELD_BYTES. */
+        yield_tracker yt_big_tail = {0};
+        probe_opt.yield_ctx = &yt_big_tail;
+        mm_journal_close(j);
+        j = NULL;
+        CHECK(mm_journal_open_multi(&j, &cfg, &probe_opt) == MM_JOURNAL_OK);
+        mm_journal_reader big_r;
+        mm_journal_reader_init(&big_r, j);
+        size_t big_got = 0;
+        vfs_begin();
+        yield_track_begin(&yt_big_tail);
+        CHECK(mm_journal_reader_read(&big_r, newest_seg_first, batch_buf, BATCH_CAP, &big_got) == MM_JOURNAL_OK);
+        CHECK(mm_journal_reader_read(&big_r, newest_seg_first + 1u, batch_buf, BATCH_CAP, &big_got) == MM_JOURNAL_OK);
+        yield_track_finish(&yt_big_tail);
+        (void)vfs_end();
+        mm_journal_reader_close(&big_r);
+        CHECK(big_got == MM_RECORD_HEADER_SIZE + 65000u);
+        CHECK(yt_big_tail.calls >= 7u);
+        CHECK(yt_big_tail.max_bytes_between <= MM_MULTI_YIELD_BYTES);
     }
 
     clock_gettime(CLOCK_MONOTONIC, &t_end);
@@ -952,7 +1014,8 @@ int main(void)
            "  buf_flush:    opendir=%" PRIu64 " stat=%" PRIu64 " fopen=%" PRIu64 " chunks=%" PRIu64 "\n"
            "  send_win 2x:  opendir=%" PRIu64 " stat=%" PRIu64 " fopen=%" PRIu64 " records=%" PRIu32 "+%" PRIu32 "\n"
            "  cold_probe:   fread=%" PRIu64 " fseek=%" PRIu64 " yields=%" PRIu64 " max_b=%" PRIu64 "\n"
-           "  cold_read:    fread=%" PRIu64 " fseek=%" PRIu64 " yields=%" PRIu64 " max_b=%" PRIu64 "\n",
+           "  cold_read:    fread=%" PRIu64 " fseek=%" PRIu64 " yields=%" PRIu64 " max_b=%" PRIu64 "\n"
+           "  med_probe:    fread=%" PRIu64 " fseek=%" PRIu64 " yields=%" PRIu64 " max_b=%" PRIu64 "\n",
            TOTAL_SEGMENTS, elapsed_ms(t_start, t_end),
            c_stats.opendir_calls, c_stats.stat_calls, c_stats.fopen_calls,
            c_usage.opendir_calls, c_usage.stat_calls, c_usage.fopen_calls, usage.segment_bytes,
@@ -966,7 +1029,8 @@ int main(void)
            c_send_win.opendir_calls, c_send_win.stat_calls, c_send_win.fopen_calls,
            send_ctx.batch_records[0], send_ctx.batch_records[1],
            c_cold_probe.fread_calls, c_cold_probe.fseek_calls, yt_cold_probe.calls, yt_cold_probe.max_bytes_between,
-           c_cold_read.fread_calls, c_cold_read.fseek_calls, yt_cold_read.calls, yt_cold_read.max_bytes_between);
+           c_cold_read.fread_calls, c_cold_read.fseek_calls, yt_cold_read.calls, yt_cold_read.max_bytes_between,
+           c_med_probe.fread_calls, c_med_probe.fseek_calls, yt_med_probe.calls, yt_med_probe.max_bytes_between);
 
 cleanup:
     g_counting = false;
@@ -977,6 +1041,7 @@ cleanup:
     free(ring_buf);
     free(rollover_payload);
     free(batch_buf);
+    cleanup_dir(med_dir);
     cleanup_dir(cold_dir);
     cleanup_dir(dest_dir);
     cleanup_dir(dir);

@@ -72,7 +72,15 @@ mm_journal_status mm_journal_open_volume_alloc(mm_journal **out, const char *pat
 /* Multi-medium segment-directory journal (e.g. primary SD + fallback flash).
  * Reads stream directly from segment files without a whole-segment RAM cache. */
 #define MM_MULTI_MAX_MEDIA 2u
-/* Cooperative yield bounds for multi-medium scans (records/entries or bytes read). */
+/* Strict cooperative yield bounds for multi-medium scans: between callbacks,
+ * loops walk at most MM_MULTI_YIELD_RECORDS records/directory entries and read
+ * at most MM_MULTI_YIELD_BYTES via fread (yielding before any refill or chunk
+ * read that would cross the byte bound).
+ *
+ * Concurrency contract: yield_fn runs mid-operation while internal scan_buf
+ * and read-cursor state are live. Do not re-enter the same mm_journal handle
+ * from yield_fn, and keep any external journal mutex held across it (unlike
+ * mm_send_window()'s exchange callback in sender.h, which permits unlocking). */
 #define MM_MULTI_YIELD_RECORDS 64u
 #define MM_MULTI_YIELD_BYTES   (16u * 1024u)
 
@@ -112,7 +120,8 @@ typedef struct {
                                                  * mm_buffered_options.missed_loss
                                                  * (MM_BUFFERED_LOSS_INHERIT) to gate MM_LOSS_MISSED
                                                  * on buffered ring overflow. */
-    mm_yield_fn yield_fn;                       /* Optional cooperative yield callback during long scans. */
+    mm_yield_fn yield_fn;                       /* Optional cooperative yield callback during long scans.
+                                                 * Must not re-enter this journal; keep external lock held. */
     void *yield_ctx;                            /* User context passed to yield_fn. */
 } mm_multi_options;
 

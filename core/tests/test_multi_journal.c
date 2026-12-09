@@ -1671,6 +1671,143 @@ static int test_cold_seek_large_payload_and_probe_across_segments(void)
     return 0;
 }
 
+static int test_cold_reader_eof_then_append_same_reader(void)
+{
+    char dir[128];
+    make_dir(dir, "eofappend");
+
+    const char *key = "device\x1fsensor\x1f" "eof";
+    mm_journal_config cfg = {
+        .stream = {404u, 1u, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545u,
+        .destination = 5460545u,
+    };
+    mm_multi_options opt = {
+        .media = {
+            {.dir = dir, .segment_bytes = 64u * 1024u, .expected = true},
+        },
+        .medium_count = 1u,
+    };
+
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &opt) == MM_JOURNAL_OK);
+
+    /* Append 1..3, cold-read 3 on a reader (hits EOF in bulk read), then append 4
+     * and read 4 on the same reader. */
+    uint8_t p[16];
+    for (uint64_t s = 1; s <= 3; s++) {
+        memset(p, (int)(s + 0x10u), sizeof p);
+        uint64_t seq = 0;
+        CHECK(mm_journal_append(j, MM_KIND_DATA, s * 100u, 1u, p, sizeof p, &seq) == MM_JOURNAL_OK);
+        CHECK(seq == s);
+    }
+
+    mm_journal_reader r;
+    mm_journal_reader_init(&r, j);
+    uint8_t buf[128];
+    size_t used = 0;
+    CHECK(mm_journal_reader_read(&r, 3u, buf, sizeof buf, &used) == MM_JOURNAL_OK);
+    mm_record dec;
+    size_t consumed = 0;
+    CHECK(mm_record_decode(buf, used, &dec, &consumed) == MM_OK && dec.seq == 3u && dec.len == sizeof p);
+    CHECK(((const uint8_t *)dec.payload)[0] == 0x13u);
+
+    memset(p, 0x14, sizeof p);
+    uint64_t seq4 = 0;
+    CHECK(mm_journal_append(j, MM_KIND_DATA, 400u, 1u, p, sizeof p, &seq4) == MM_JOURNAL_OK);
+    CHECK(seq4 == 4u);
+
+    CHECK(mm_journal_reader_read(&r, 4u, buf, sizeof buf, &used) == MM_JOURNAL_OK);
+    CHECK(mm_record_decode(buf, used, &dec, &consumed) == MM_OK && dec.seq == 4u && dec.len == sizeof p);
+    CHECK(((const uint8_t *)dec.payload)[0] == 0x14u);
+
+    mm_journal_reader_close(&r);
+    mm_journal_close(j);
+    cleanup_test_dir(dir);
+    return 0;
+}
+
+static int test_cold_reader_too_small_and_straddle_next(void)
+{
+    char dir[128];
+    make_dir(dir, "straddle");
+
+    const char *key = "device\x1fsensor\x1fstrad";
+    mm_journal_config cfg = {
+        .stream = {405u, 1u, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545u,
+        .destination = 5460545u,
+    };
+    mm_multi_options opt = {
+        .media = {
+            {.dir = dir, .segment_bytes = 256u * 1024u, .expected = true},
+        },
+        .medium_count = 1u,
+    };
+
+    /* Header is 28 + 19 = 47 B. Each 400 B record (32 B header + 368 B payload) puts
+     * record 11 at offset 47 + 10*400 = 4047 (avail = 49 B in 4096 B buf, so total > avail). */
+    const uint32_t plen = 368u;
+    const size_t rec_len = MM_RECORD_HEADER_SIZE + plen;
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &opt) == MM_JOURNAL_OK);
+    uint8_t payload[368];
+    for (uint64_t s = 1; s <= 20; s++) {
+        for (size_t i = 0; i < plen; i++)
+            payload[i] = (uint8_t)((s * 31u + i * 3u) & 0xFFu);
+        uint64_t seq = 0;
+        CHECK(mm_journal_append(j, MM_KIND_DATA, s * 100u, 1u, payload, plen, &seq) == MM_JOURNAL_OK);
+        CHECK(seq == s);
+    }
+    mm_journal_close(j);
+
+    /* (b) Cold mm_journal_reader_read hits MM_JOURNAL_TOO_SMALL, retries in place on same reader,
+     *     then reads seq + 1 on the same reader. */
+    CHECK(mm_journal_open_multi(&j, &cfg, &opt) == MM_JOURNAL_OK);
+    mm_journal_reader r;
+    mm_journal_reader_init(&r, j);
+    uint8_t tiny[32];
+    uint8_t buf[512];
+    size_t used = 0;
+    CHECK(mm_journal_reader_read(&r, 15u, tiny, sizeof tiny, &used) == MM_JOURNAL_TOO_SMALL);
+    CHECK(used == rec_len);
+    CHECK(mm_journal_reader_read(&r, 15u, buf, sizeof buf, &used) == MM_JOURNAL_OK && used == rec_len);
+    mm_record dec;
+    size_t consumed = 0;
+    CHECK(mm_record_decode(buf, used, &dec, &consumed) == MM_OK && dec.seq == 15u && dec.len == plen);
+    CHECK(((const uint8_t *)dec.payload)[0] == (uint8_t)((15u * 31u) & 0xFFu));
+    CHECK(((const uint8_t *)dec.payload)[plen - 1u] == (uint8_t)((15u * 31u + (plen - 1u) * 3u) & 0xFFu));
+
+    CHECK(mm_journal_reader_read(&r, 16u, buf, sizeof buf, &used) == MM_JOURNAL_OK && used == rec_len);
+    CHECK(mm_record_decode(buf, used, &dec, &consumed) == MM_OK && dec.seq == 16u && dec.len == plen);
+    CHECK(((const uint8_t *)dec.payload)[0] == (uint8_t)((16u * 31u) & 0xFFu));
+    mm_journal_reader_close(&r);
+    mm_journal_close(j);
+
+    /* (c) Cold mm_journal_reader_read matches record 11 (total > avail straddling 4 KiB buffer),
+     *     then reads record 12 on the same reader. */
+    CHECK(mm_journal_open_multi(&j, &cfg, &opt) == MM_JOURNAL_OK);
+    mm_journal_reader_init(&r, j);
+    CHECK(mm_journal_reader_read(&r, 11u, buf, sizeof buf, &used) == MM_JOURNAL_OK && used == rec_len);
+    CHECK(mm_record_decode(buf, used, &dec, &consumed) == MM_OK && dec.seq == 11u && dec.len == plen);
+    for (size_t i = 0; i < plen; i++)
+        CHECK(((const uint8_t *)dec.payload)[i] == (uint8_t)((11u * 31u + i * 3u) & 0xFFu));
+
+    CHECK(mm_journal_reader_read(&r, 12u, buf, sizeof buf, &used) == MM_JOURNAL_OK && used == rec_len);
+    CHECK(mm_record_decode(buf, used, &dec, &consumed) == MM_OK && dec.seq == 12u && dec.len == plen);
+    for (size_t i = 0; i < plen; i++)
+        CHECK(((const uint8_t *)dec.payload)[i] == (uint8_t)((12u * 31u + i * 3u) & 0xFFu));
+
+    mm_journal_reader_close(&r);
+    mm_journal_close(j);
+    cleanup_test_dir(dir);
+    return 0;
+}
+
 int main(void)
 {
     if (test_failover_cid_holdoff_and_multimedium_read()) return 1;
@@ -1689,5 +1826,7 @@ int main(void)
     if (test_cold_seek_small_records_and_yield()) return 1;
     if (test_cold_seek_torn_tail_and_corrupt_mid_segment()) return 1;
     if (test_cold_seek_large_payload_and_probe_across_segments()) return 1;
+    if (test_cold_reader_eof_then_append_same_reader()) return 1;
+    if (test_cold_reader_too_small_and_straddle_next()) return 1;
     return 0;
 }
