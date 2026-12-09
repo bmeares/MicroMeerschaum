@@ -1473,6 +1473,7 @@ static mm_journal_status probe_next(mm_multi *m, uint64_t from, uint64_t *seq_ou
         else { m->skip_waiting_from = from; m->skip_wait_count = 1u; }
         if (m->skip_wait_count < m->skip_waits) return MM_JOURNAL_BUSY;
     }
+    uint32_t held_waits = m->skip_wait_count;
     m->skip_wait_count = 0;
 
     if (allow_evict_emit && m->emit_gap_loss) {
@@ -1489,6 +1490,8 @@ static mm_journal_status probe_next(mm_multi *m, uint64_t from, uint64_t *seq_ou
         }
         if (m->buffered_owner_slot) {
             publish_buffered_evict_req(m, from, lowest - 1u);
+            /* Keep the expired hold-back so the post-flush retry reaches the committed marker. */
+            m->skip_wait_count = held_waits;
             return MM_JOURNAL_BUSY;
         }
         account_skipped_gap(m, from, lowest);
