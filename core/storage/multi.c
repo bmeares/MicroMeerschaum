@@ -15,11 +15,15 @@
 #include <unistd.h>
 
 #define MULTI_PATH_MAX 320u
+#define MULTI_SCAN_BUF_SIZE 4096u
 #define MM_MULTI_OLDEST_CACHE 16u
 #define META_FILE "mm_multi.meta"
 #define META_TMP  "mm_multi.meta.tmp"
 #define META_SIZE 44u
 #define LOSS_FRAME (MM_RECORD_HEADER_SIZE + MM_LOSS_SIZE)
+
+_Static_assert(MULTI_SCAN_BUF_SIZE >= MM_SEGMENT_HEADER_MAX,
+               "MULTI_SCAN_BUF_SIZE too small for segment header");
 
 typedef struct {
     uint64_t segment_first;
@@ -113,7 +117,44 @@ struct mm_multi {
 
     mm_journal_barrier barrier;
     void *barrier_ctx;
+
+    mm_yield_fn yield_fn;
+    void *yield_ctx;
+    uint32_t yield_items;
+    size_t yield_bytes;
+    uint8_t scan_buf[MULTI_SCAN_BUF_SIZE];
 };
+
+typedef struct {
+    mm_yield_fn fn;
+    void *ctx;
+    uint32_t items;
+    size_t bytes;
+} yield_state;
+
+static void yield_account(yield_state *y, uint32_t items, size_t bytes)
+{
+    if (!y->fn) return;
+    y->items += items;
+    y->bytes += bytes;
+    if (y->items >= MM_MULTI_YIELD_RECORDS || y->bytes >= MM_MULTI_YIELD_BYTES) {
+        y->items = 0u;
+        y->bytes = 0u;
+        y->fn(y->ctx);
+    }
+}
+
+static void multi_yield(mm_multi *m, uint32_t items, size_t bytes)
+{
+    if (!m || !m->yield_fn) return;
+    m->yield_items += items;
+    m->yield_bytes += bytes;
+    if (m->yield_items >= MM_MULTI_YIELD_RECORDS || m->yield_bytes >= MM_MULTI_YIELD_BYTES) {
+        m->yield_items = 0u;
+        m->yield_bytes = 0u;
+        m->yield_fn(m->yield_ctx);
+    }
+}
 
 uint64_t mm_card_id(int mfg_id, uint32_t serial, int date)
 {
@@ -255,8 +296,8 @@ static bool meta_erase(mm_multi *m, const char *key)
     return had;
 }
 
-/* Streaming segment scanner: validates header and every record CRC using only
- * a 256-byte stack chunk buffer (0 bytes heap, no 1 MiB segment cache). */
+/* Streaming segment scanner: validates header and every record CRC using
+ * m->scan_buf (bounded 4 KiB buffer, no whole-segment RAM cache). */
 typedef struct {
     size_t header_size;
     size_t frontier;
@@ -270,8 +311,8 @@ typedef struct {
     uint64_t evict_last;
 } stream_scan;
 
-static bool scan_segment_file(const char *path, const char *expect_key, size_t expect_key_len,
-                              stream_scan *out)
+static bool scan_segment_file(mm_multi *m, const char *path, const char *expect_key,
+                              size_t expect_key_len, stream_scan *out)
 {
     *out = (stream_scan){0};
     FILE *f = fopen(path, "rb");
@@ -280,10 +321,15 @@ static bool scan_segment_file(const char *path, const char *expect_key, size_t e
     if (fstat(fileno(f), &st) != 0 || st.st_size < 0) { fclose(f); return false; }
     out->file_size = (size_t)st.st_size;
 
-    uint8_t head[MM_SEGMENT_HEADER_MAX];
-    size_t got = fread(head, 1u, sizeof head, f);
+    uint8_t *buf = m->scan_buf;
+    const size_t buf_cap = sizeof m->scan_buf;
+    size_t buf_len = fread(buf, 1u, buf_cap, f);
+    if (ferror(f)) { fclose(f); return false; }
+    if (buf_len > 0u) multi_yield(m, 0u, buf_len);
+
+    size_t hprobe = buf_len < MM_SEGMENT_HEADER_MAX ? buf_len : MM_SEGMENT_HEADER_MAX;
     mm_scan seg;
-    if (mm_segment_scan(head, got, &seg) != MM_OK) { fclose(f); return false; }
+    if (mm_segment_scan(buf, hprobe, &seg) != MM_OK) { fclose(f); return false; }
     if (expect_key && (seg.key_len != expect_key_len || memcmp(seg.key, expect_key, expect_key_len) != 0)) {
         fclose(f);
         return false;
@@ -293,13 +339,24 @@ static bool scan_segment_file(const char *path, const char *expect_key, size_t e
     out->first_seq = seg.first_seq;
     out->max_boot = seg.boot;
 
-    if (fseek(f, (long)seg.header_size, SEEK_SET) != 0) { fclose(f); return false; }
+    size_t buf_off = seg.header_size;
     uint64_t expected_seq = seg.first_seq;
     for (;;) {
-        uint8_t rh[MM_RECORD_HEADER_SIZE];
-        if (fread(rh, 1u, sizeof rh, f) != sizeof rh) break;
+        if (buf_len - buf_off < MM_RECORD_HEADER_SIZE) {
+            size_t avail = buf_len - buf_off;
+            if (avail > 0u && buf_off > 0u) memmove(buf, buf + buf_off, avail);
+            buf_off = 0u;
+            buf_len = avail;
+            size_t got = fread(buf + buf_len, 1u, buf_cap - buf_len, f);
+            if (ferror(f)) break;
+            buf_len += got;
+            if (got > 0u) multi_yield(m, 0u, got);
+            if (buf_len < MM_RECORD_HEADER_SIZE) break;
+        }
+        const uint8_t *rh = buf + buf_off;
         if (rh[0] != 'M' || rh[1] != 'R' || rh[2] != MM_WIRE_VERSION) break;
-        if (rh[3] != MM_KIND_DATA && rh[3] != MM_KIND_LOSS) break;
+        uint8_t kind = rh[3];
+        if (kind != MM_KIND_DATA && kind != MM_KIND_LOSS) break;
         uint32_t plen = mm_get32(rh + 4);
         uint64_t seq = mm_get64(rh + 8);
         uint32_t boot = mm_get32(rh + 24);
@@ -307,22 +364,30 @@ static bool scan_segment_file(const char *path, const char *expect_key, size_t e
         if (plen > MM_RECORD_MAX_PAYLOAD || seq != expected_seq) break;
 
         uint32_t crc = mm_crc32(0u, rh, 28u);
-        uint8_t chunk[256];
+        buf_off += MM_RECORD_HEADER_SIZE;
         uint8_t loss_payload[MM_LOSS_SIZE];
         size_t rem = plen;
         size_t off = 0;
         bool read_ok = true;
         while (rem) {
-            size_t take = rem < sizeof chunk ? rem : sizeof chunk;
-            if (fread(chunk, 1u, take, f) != take) { read_ok = false; break; }
-            crc = mm_crc32(crc, chunk, take);
-            if (rh[3] == MM_KIND_LOSS && plen == MM_LOSS_SIZE && off + take <= MM_LOSS_SIZE)
-                memcpy(loss_payload + off, chunk, take);
+            if (buf_off == buf_len) {
+                size_t got = fread(buf, 1u, buf_cap, f);
+                if (ferror(f) || got == 0u) { read_ok = false; break; }
+                buf_off = 0u;
+                buf_len = got;
+                multi_yield(m, 0u, got);
+            }
+            size_t avail = buf_len - buf_off;
+            size_t take = rem < avail ? rem : avail;
+            crc = mm_crc32(crc, buf + buf_off, take);
+            if (kind == MM_KIND_LOSS && plen == MM_LOSS_SIZE && off + take <= MM_LOSS_SIZE)
+                memcpy(loss_payload + off, buf + buf_off, take);
+            buf_off += take;
             off += take;
             rem -= take;
         }
         if (!read_ok || crc != want_crc) break;
-        if (rh[3] == MM_KIND_LOSS) {
+        if (kind == MM_KIND_LOSS) {
             mm_loss loss;
             if (plen == MM_LOSS_SIZE && mm_loss_decode(loss_payload, plen, seq, &loss) == MM_OK &&
                 loss.kind == MM_LOSS_EVICTED) {
@@ -335,6 +400,7 @@ static bool scan_segment_file(const char *path, const char *expect_key, size_t e
         out->last_seq = seq;
         if (boot > out->max_boot) out->max_boot = boot;
         out->frontier += MM_RECORD_HEADER_SIZE + (size_t)plen;
+        multi_yield(m, 1u, 0u);
         if (expected_seq == UINT64_MAX) break;
         expected_seq++;
     }
@@ -361,7 +427,7 @@ static void sorted_insert_oldest(uint64_t seqs[MM_MULTI_OLDEST_CACHE], size_t *c
     }
 }
 
-static bool scan_medium_index(medium_state *med)
+static bool scan_medium_index(mm_multi *m, medium_state *med)
 {
     med->segment_count = 0;
     med->newest_seq = 0;
@@ -372,6 +438,7 @@ static bool scan_medium_index(medium_state *med)
     if (!d) return false;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
+        multi_yield(m, 1u, 0u);
         uint64_t seq = 0;
         if (!parse_seg_name(e->d_name, &seq)) continue;
         med->segment_count++;
@@ -384,7 +451,7 @@ static bool scan_medium_index(medium_state *med)
 }
 
 /* Locate newest segment <= from and oldest segment > from in a directory. */
-static bool find_around(const char *dir, uint64_t from, uint64_t *before, uint64_t *after)
+static bool find_around(mm_multi *m, const char *dir, uint64_t from, uint64_t *before, uint64_t *after)
 {
     *before = 0;
     *after = 0;
@@ -392,6 +459,7 @@ static bool find_around(const char *dir, uint64_t from, uint64_t *before, uint64
     if (!d) return false;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
+        multi_yield(m, 1u, 0u);
         uint64_t seq = 0;
         if (!parse_seg_name(e->d_name, &seq)) continue;
         if (seq <= from) {
@@ -417,8 +485,9 @@ static void retire_oldest(mm_multi *m)
     medium_state *med = &m->media[m->active];
     if (!med->mounted || !med->dir || !med->min_free_percent || !med->free_space) return;
     while (free_percent(med) < med->min_free_percent && med->segment_count > 1u) {
+        multi_yield(m, 1u, 0u);
         if (med->oldest_count < 2u) {
-            scan_medium_index(med);
+            scan_medium_index(m, med);
             if (med->oldest_count < 2u || med->segment_count <= 1u) break;
         }
         uint64_t oldest = med->oldest_seqs[0];
@@ -451,7 +520,7 @@ static void retire_oldest(mm_multi *m)
                 }
             } else {
                 uint64_t before = 0, after = 0;
-                if (find_around(other->dir, oldest, &before, &after)) {
+                if (find_around(m, other->dir, oldest, &before, &after)) {
                     if (before == oldest) other_has_same = true;
                     cand = after;
                 }
@@ -523,7 +592,7 @@ static bool open_new_segment(mm_multi *m, uint64_t first_seq, uint32_t boot)
     if (fwrite(header, 1u, hlen, f) != hlen || fflush(f) != 0 || sync_fd(m, fileno(f)) < 0) {
         fclose(f);
         if (remove(path) == 0 && med->segment_count > 0u && med->newest_seq == first_seq)
-            scan_medium_index(med);
+            scan_medium_index(m, med);
         return false;
     }
     m->seg_file = f;
@@ -580,7 +649,7 @@ static mm_journal_status write_run_internal(mm_multi *m, const uint8_t *records,
             char path[MULTI_PATH_MAX];
             if (med->dir && format_seg_path(path, med->dir, failed_first) &&
                 remove(path) == 0 && med->segment_count > 0u && med->newest_seq == failed_first) {
-                scan_medium_index(med);
+                scan_medium_index(m, med);
             }
         }
         handle_write_failure(m);
@@ -698,21 +767,104 @@ static void cursor_set(read_cursor *cur, uint64_t seg_first, uint64_t next_seg_f
 }
 
 /* Seek inside one open segment file to the first record with seq >= target.
- * Tracks *file_pos to skip redundant fseek() calls and preserve stdio buffering.
- * When probe_only is false, exact match copies into out/cap (restoring *file_pos
- * to rec_start on MM_JOURNAL_TOO_SMALL so an open reader can retry in place). */
-static mm_journal_status seek_record_stream(FILE *f, long *file_pos, read_cursor *cur,
+ * Warm exact-offset sequential reads stay unbuffered to preserve stdio stream
+ * position; cold and forward-skip scans parse consecutive headers from
+ * m->scan_buf (4 KiB) to avoid per-record fread/fseek overhead. */
+static mm_journal_status seek_record_stream(mm_multi *m, FILE *f, long *file_pos, read_cursor *cur,
                                             uint64_t seg_first, uint64_t next_seg_first,
                                             uint64_t target, bool probe_only,
                                             uint64_t *found_seq,
                                             uint8_t *out, size_t cap, size_t *used,
                                             bool *io_err)
 {
+    uint8_t *buf = m->scan_buf;
+    const size_t buf_cap = sizeof m->scan_buf;
     long pos = 0;
     uint64_t passed = 0;
+    long buf_base = 0;
+    size_t buf_off = 0;
+    size_t buf_len = 0;
+
     if (cur->segment_first == seg_first && target >= cur->passed_seq && cur->offset > 0) {
         pos = cur->offset;
         passed = cur->passed_seq;
+        if (*file_pos != pos) {
+            if (fseek(f, pos, SEEK_SET) != 0) {
+                *file_pos = -1;
+                *io_err = true;
+                return MM_JOURNAL_IO;
+            }
+            *file_pos = pos;
+        }
+        /* Warm sequential fast-path: keep FILE *f aligned at record boundary. */
+        if (!probe_only && target == cur->passed_seq) {
+            long rec_start = *file_pos;
+            uint8_t rh[MM_RECORD_HEADER_SIZE];
+            size_t got_rh = fread(rh, 1u, sizeof rh, f);
+            if (got_rh != sizeof rh) {
+                if (ferror(f)) {
+                    *io_err = true;
+                    *file_pos = -1;
+                } else {
+                    *file_pos = rec_start + (long)got_rh;
+                }
+                cursor_set(cur, seg_first, next_seg_first, rec_start > 0 ? rec_start : pos, passed);
+                return MM_JOURNAL_NOT_FOUND;
+            }
+            *file_pos = rec_start + (long)sizeof rh;
+            if (rh[0] != 'M' || rh[1] != 'R' || rh[2] != MM_WIRE_VERSION)
+                return MM_JOURNAL_NOT_FOUND;
+            uint32_t plen = mm_get32(rh + 4);
+            uint64_t seq = mm_get64(rh + 8);
+            if (plen > MM_RECORD_MAX_PAYLOAD || !seq) return MM_JOURNAL_NOT_FOUND;
+            size_t total = MM_RECORD_HEADER_SIZE + (size_t)plen;
+            if (seq >= target) {
+                *found_seq = seq;
+                if (seq > target) {
+                    cursor_set(cur, seg_first, next_seg_first, rec_start, seq);
+                    return MM_JOURNAL_OK;
+                }
+                if (used) *used = total;
+                if (cap < total) {
+                    cursor_set(cur, seg_first, next_seg_first, rec_start, seq);
+                    if (fseek(f, rec_start, SEEK_SET) == 0) *file_pos = rec_start;
+                    else *file_pos = -1;
+                    return MM_JOURNAL_TOO_SMALL;
+                }
+                memcpy(out, rh, sizeof rh);
+                if (plen) {
+                    size_t got_p = fread(out + sizeof rh, 1u, plen, f);
+                    if (got_p != plen) {
+                        if (ferror(f)) {
+                            *io_err = true;
+                            *file_pos = -1;
+                        } else {
+                            *file_pos += (long)got_p;
+                        }
+                        return MM_JOURNAL_NOT_FOUND;
+                    }
+                    *file_pos += (long)plen;
+                }
+                mm_record dec;
+                size_t consumed = 0;
+                if (mm_record_decode(out, total, &dec, &consumed) != MM_OK || consumed != total)
+                    return MM_JOURNAL_NOT_FOUND;
+                cursor_set(cur, seg_first, next_seg_first, *file_pos, seq + 1u);
+                multi_yield(m, 1u, total);
+                return MM_JOURNAL_OK;
+            }
+            /* Warm cursor unexpectedly behind target: skip payload and fall into bulk scan. */
+            if (fseek(f, (long)plen, SEEK_CUR) != 0) {
+                *file_pos = -1;
+                *io_err = true;
+                return MM_JOURNAL_IO;
+            }
+            *file_pos += (long)plen;
+            pos = *file_pos;
+            passed = seq + 1u;
+            multi_yield(m, 1u, total);
+        }
+        buf_base = pos;
     } else {
         if (*file_pos != 0) {
             if (fseek(f, 0, SEEK_SET) != 0) {
@@ -722,63 +874,104 @@ static mm_journal_status seek_record_stream(FILE *f, long *file_pos, read_cursor
             }
             *file_pos = 0;
         }
-        uint8_t head[MM_SEGMENT_HEADER_MAX];
-        size_t n = fread(head, 1u, sizeof head, f);
+        size_t n = fread(buf, 1u, buf_cap, f);
         if (ferror(f)) {
             *file_pos = -1;
             *io_err = true;
             return MM_JOURNAL_NOT_FOUND;
         }
         *file_pos = (long)n;
+        if (n > 0u) multi_yield(m, 0u, n);
+        size_t hprobe = n < MM_SEGMENT_HEADER_MAX ? n : MM_SEGMENT_HEADER_MAX;
         mm_scan sc;
-        if (mm_segment_scan(head, n, &sc) != MM_OK)
+        if (mm_segment_scan(buf, hprobe, &sc) != MM_OK)
             return MM_JOURNAL_NOT_FOUND;
         pos = (long)sc.header_size;
         passed = 0;
-    }
-    if (*file_pos != pos) {
-        if (fseek(f, pos, SEEK_SET) != 0) {
-            *file_pos = -1;
-            *io_err = true;
-            return MM_JOURNAL_IO;
-        }
-        *file_pos = pos;
+        buf_base = 0;
+        buf_off = sc.header_size;
+        buf_len = n;
     }
 
     for (;;) {
-        long rec_start = *file_pos;
-        uint8_t rh[MM_RECORD_HEADER_SIZE];
-        size_t got_rh = fread(rh, 1u, sizeof rh, f);
-        if (got_rh != sizeof rh) {
+        long rec_start = buf_base + (long)buf_off;
+        if (buf_len - buf_off < MM_RECORD_HEADER_SIZE) {
+            size_t avail = buf_len - buf_off;
+            if (avail > 0u && buf_off > 0u) memmove(buf, buf + buf_off, avail);
+            buf_base = rec_start;
+            buf_off = 0u;
+            buf_len = avail;
+            size_t got = fread(buf + buf_len, 1u, buf_cap - buf_len, f);
             if (ferror(f)) {
                 *io_err = true;
                 *file_pos = -1;
-            } else {
-                *file_pos = rec_start + (long)got_rh;
+                cursor_set(cur, seg_first, next_seg_first, rec_start > 0 ? rec_start : pos, passed);
+                return MM_JOURNAL_NOT_FOUND;
             }
-            cursor_set(cur, seg_first, next_seg_first, rec_start > 0 ? rec_start : pos, passed);
-            return MM_JOURNAL_NOT_FOUND;
+            buf_len += got;
+            *file_pos = buf_base + (long)buf_len;
+            if (got > 0u) multi_yield(m, 0u, got);
+            if (buf_len < MM_RECORD_HEADER_SIZE) {
+                cursor_set(cur, seg_first, next_seg_first, rec_start > 0 ? rec_start : pos, passed);
+                return MM_JOURNAL_NOT_FOUND;
+            }
         }
-        *file_pos = rec_start + (long)sizeof rh;
+
+        const uint8_t *rh = buf + buf_off;
         if (rh[0] != 'M' || rh[1] != 'R' || rh[2] != MM_WIRE_VERSION)
             return MM_JOURNAL_NOT_FOUND;
         uint32_t plen = mm_get32(rh + 4);
         uint64_t seq = mm_get64(rh + 8);
         if (plen > MM_RECORD_MAX_PAYLOAD || !seq) return MM_JOURNAL_NOT_FOUND;
+        size_t total = MM_RECORD_HEADER_SIZE + (size_t)plen;
+        size_t avail = buf_len - buf_off;
+
         if (seq < target) {
-            if (fseek(f, (long)plen, SEEK_CUR) != 0) {
-                *file_pos = -1;
-                *io_err = true;
-                return MM_JOURNAL_IO;
+            size_t skip_account = 0u;
+            if (total <= avail) {
+                buf_off += total;
+            } else {
+                size_t skip = total - avail;
+                if (skip < buf_cap) {
+                    /* Refill sequentially instead of fseek so small payloads stay zero-seek. */
+                    buf_base += (long)buf_len;
+                    size_t got = fread(buf, 1u, buf_cap, f);
+                    if (ferror(f)) {
+                        *io_err = true;
+                        *file_pos = -1;
+                        return MM_JOURNAL_IO;
+                    }
+                    *file_pos = buf_base + (long)got;
+                    if (got > 0u) multi_yield(m, 0u, got);
+                    if (got < skip) {
+                        pos = rec_start + (long)total;
+                        passed = seq + 1u;
+                        cursor_set(cur, seg_first, next_seg_first, pos, passed);
+                        return MM_JOURNAL_NOT_FOUND;
+                    }
+                    buf_off = skip;
+                    buf_len = got;
+                } else {
+                    if (fseek(f, (long)skip, SEEK_CUR) != 0) {
+                        *file_pos = -1;
+                        *io_err = true;
+                        return MM_JOURNAL_IO;
+                    }
+                    buf_base = rec_start + (long)total;
+                    buf_off = 0u;
+                    buf_len = 0u;
+                    *file_pos = buf_base;
+                    skip_account = skip;
+                }
             }
-            *file_pos += (long)plen;
-            pos = *file_pos;
+            pos = rec_start + (long)total;
             passed = seq + 1u;
+            multi_yield(m, 1u, skip_account);
             continue;
         }
+
         /* Found first record with seq >= target. */
         *found_seq = seq;
-        size_t total = MM_RECORD_HEADER_SIZE + (size_t)plen;
         if (probe_only || seq > target) {
             /* Keep cursor positioned right BEFORE this record. */
             cursor_set(cur, seg_first, next_seg_first, rec_start, seq);
@@ -792,19 +985,32 @@ static mm_journal_status seek_record_stream(FILE *f, long *file_pos, read_cursor
             else *file_pos = -1;
             return MM_JOURNAL_TOO_SMALL;
         }
-        memcpy(out, rh, sizeof rh);
-        if (plen) {
-            size_t got_p = fread(out + sizeof rh, 1u, plen, f);
-            if (got_p != plen) {
+        if (total <= avail) {
+            memcpy(out, rh, total);
+            long end_pos = rec_start + (long)total;
+            if (*file_pos != end_pos) {
+                if (fseek(f, end_pos, SEEK_SET) != 0) {
+                    *file_pos = -1;
+                    *io_err = true;
+                    return MM_JOURNAL_IO;
+                }
+                *file_pos = end_pos;
+            }
+        } else {
+            memcpy(out, rh, avail);
+            size_t rem = total - avail;
+            size_t got_rem = fread(out + avail, 1u, rem, f);
+            if (got_rem != rem) {
                 if (ferror(f)) {
                     *io_err = true;
                     *file_pos = -1;
                 } else {
-                    *file_pos += (long)got_p;
+                    *file_pos += (long)got_rem;
                 }
                 return MM_JOURNAL_NOT_FOUND;
             }
-            *file_pos += (long)plen;
+            *file_pos += (long)rem;
+            multi_yield(m, 0u, rem);
         }
         mm_record dec;
         size_t consumed = 0;
@@ -826,7 +1032,7 @@ static bool medium_readable_for(const mm_multi *m, size_t idx, uint64_t seq, boo
     return true;
 }
 
-static mm_journal_status try_segment_seek(const medium_state *med, read_cursor *cur,
+static mm_journal_status try_segment_seek(mm_multi *m, const medium_state *med, read_cursor *cur,
                                           uint64_t seg_first, uint64_t next_seg_first,
                                           uint64_t target, bool probe_only,
                                           uint8_t *out, size_t cap, size_t *used,
@@ -841,7 +1047,7 @@ static mm_journal_status try_segment_seek(const medium_state *med, read_cursor *
     if (!f) return MM_JOURNAL_NOT_FOUND;
     *opened = true;
     long file_pos = 0;
-    mm_journal_status st = seek_record_stream(f, &file_pos, cur, seg_first, next_seg_first,
+    mm_journal_status st = seek_record_stream(m, f, &file_pos, cur, seg_first, next_seg_first,
                                               target, probe_only, found_seq, out, cap, used, io_err);
     if (keep_file && !probe_only &&
         (st == MM_JOURNAL_OK || st == MM_JOURNAL_TOO_SMALL) && *found_seq == target) {
@@ -855,7 +1061,7 @@ static mm_journal_status try_segment_seek(const medium_state *med, read_cursor *
 
 /* Locate and seek to `target` on one mounted medium using the cursor fast-path
  * (0 opendir) before falling back to find_around(). */
-static mm_journal_status medium_seek(medium_state *med, uint64_t target, bool probe_only,
+static mm_journal_status medium_seek(mm_multi *m, medium_state *med, uint64_t target, bool probe_only,
                                      uint8_t *out, size_t cap, size_t *used,
                                      uint64_t *found_seq, uint64_t *after_out, bool *io_err,
                                      FILE **keep_file, long *keep_pos,
@@ -881,7 +1087,7 @@ static mm_journal_status medium_seek(medium_state *med, uint64_t target, bool pr
         uint64_t seg = med->cursor.segment_first;
         uint64_t next_seg = med->cursor.next_segment_first;
         bool opened = false, seg_io = false;
-        mm_journal_status st = try_segment_seek(med, &med->cursor, seg, next_seg, target,
+        mm_journal_status st = try_segment_seek(m, med, &med->cursor, seg, next_seg, target,
                                                 probe_only, out, cap, used, found_seq,
                                                 &seg_io, keep_file, keep_pos, &opened);
         if (opened) {
@@ -908,7 +1114,7 @@ static mm_journal_status medium_seek(medium_state *med, uint64_t target, bool pr
         target == med->cursor.next_segment_first) {
         uint64_t seg = med->cursor.next_segment_first;
         bool opened = false, seg_io = false;
-        mm_journal_status st = try_segment_seek(med, &med->cursor, seg, 0u, target,
+        mm_journal_status st = try_segment_seek(m, med, &med->cursor, seg, 0u, target,
                                                 probe_only, out, cap, used, found_seq,
                                                 &seg_io, keep_file, keep_pos, &opened);
         if (opened) {
@@ -923,7 +1129,7 @@ static mm_journal_status medium_seek(medium_state *med, uint64_t target, bool pr
 
     /* Cold/rollover fallback: scan directory to locate bracketing segments. */
     uint64_t before = 0, after = 0;
-    if (!find_around(med->dir, target, &before, &after)) {
+    if (!find_around(m, med->dir, target, &before, &after)) {
         *io_err = true;
         return MM_JOURNAL_NOT_FOUND;
     }
@@ -934,7 +1140,7 @@ static mm_journal_status medium_seek(medium_state *med, uint64_t target, bool pr
         return MM_JOURNAL_NOT_FOUND;
     }
     bool opened = false, seg_io = false;
-    mm_journal_status st = try_segment_seek(med, &med->cursor, before, after, target,
+    mm_journal_status st = try_segment_seek(m, med, &med->cursor, before, after, target,
                                             probe_only, out, cap, used, found_seq,
                                             &seg_io, keep_file, keep_pos, &opened);
     if (!opened || seg_io) *io_err = true;
@@ -954,7 +1160,7 @@ mm_journal_status mm_multi_read(mm_multi *m, uint64_t seq, uint8_t *out, size_t 
         uint64_t found = 0;
         bool io_err = false;
         size_t need = 0;
-        mm_journal_status st = medium_seek(med, seq, false, out, cap, &need,
+        mm_journal_status st = medium_seek(m, med, seq, false, out, cap, &need,
                                            &found, NULL, &io_err, NULL, NULL, 0u);
         if (st == MM_JOURNAL_OK && found == seq) {
             *used = need;
@@ -1016,7 +1222,7 @@ mm_journal_status mm_multi_reader_read(mm_multi *m, mm_journal_reader *r, uint64
             uint64_t found = 0;
             bool io_err = false;
             size_t need = 0;
-            mm_journal_status st = seek_record_stream(impl.file, &impl.file_pos, &cur,
+            mm_journal_status st = seek_record_stream(m, impl.file, &impl.file_pos, &cur,
                                                       impl.seg_first, impl.next_seg_first,
                                                       seq, false, &found, out, cap, &need,
                                                       &io_err);
@@ -1048,7 +1254,7 @@ mm_journal_status mm_multi_reader_read(mm_multi *m, mm_journal_reader *r, uint64
         FILE *keep = NULL;
         long keep_pos = 0;
         uint64_t skip = (idx == tried_medium) ? tried_seg : 0u;
-        mm_journal_status st = medium_seek(med, seq, false, out, cap, &need,
+        mm_journal_status st = medium_seek(m, med, seq, false, out, cap, &need,
                                            &found, NULL, &io_err,
                                            &keep, &keep_pos, skip);
         if ((st == MM_JOURNAL_OK || st == MM_JOURNAL_TOO_SMALL) && found == seq) {
@@ -1098,7 +1304,7 @@ static mm_journal_status probe_next(mm_multi *m, uint64_t from, uint64_t *seq_ou
         medium_state *med = &m->media[idx];
         uint64_t found = 0, after = 0;
         bool io_err = false;
-        mm_journal_status st = medium_seek(med, from, true, NULL, 0, NULL,
+        mm_journal_status st = medium_seek(m, med, from, true, NULL, 0, NULL,
                                            &found, &after, &io_err, NULL, NULL, 0u);
         if (io_err) err = true;
         if (after && after < lowest) lowest = after;
@@ -1196,6 +1402,7 @@ mm_journal_status mm_multi_reclaim(mm_multi *m)
 
         struct dirent *e;
         while ((e = readdir(d)) != NULL) {
+            multi_yield(m, 1u, 0u);
             uint64_t first = 0;
             if (!parse_seg_name(e->d_name, &first)) continue;
             if (first > m->confirmed) continue;
@@ -1224,7 +1431,7 @@ mm_journal_status mm_multi_reclaim(mm_multi *m)
                 char path[MULTI_PATH_MAX];
                 stream_scan sc;
                 if (format_seg_path(path, med->dir, boundary) &&
-                    scan_segment_file(path, m->key, m->config.stream.key_len, &sc) &&
+                    scan_segment_file(m, path, m->key, m->config.stream.key_len, &sc) &&
                     sc.records > 0u && sc.last_seq <= m->confirmed &&
                     remove(path) == 0) {
                     removed_any = true;
@@ -1233,7 +1440,7 @@ mm_journal_status mm_multi_reclaim(mm_multi *m)
         }
 
         if (removed_any) {
-            scan_medium_index(med);
+            scan_medium_index(m, med);
             forget_cursors(m);
         }
     }
@@ -1291,7 +1498,7 @@ mm_mount_result mm_multi_mount_primary(mm_multi *m, const char *dir, uint64_t ca
     m->media[0].card_id = card_id;
     m->media[0].free_space = free_space;
     m->media[0].ctx = free_ctx;
-    scan_medium_index(&m->media[0]);
+    scan_medium_index(m, &m->media[0]);
     m->primary_ejected = false;
     forget_cursors(m);
 
@@ -1356,8 +1563,10 @@ bool mm_multi_usage_get(const mm_multi *m, size_t medium_index, mm_multi_usage *
     DIR *d = opendir(med->dir);
     if (!d) return false;
     *out = (mm_multi_usage){0};
+    yield_state ys = {.fn = m->yield_fn, .ctx = m->yield_ctx};
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
+        yield_account(&ys, 1u, 0u);
         uint64_t first = 0;
         if (!parse_seg_name(e->d_name, &first)) continue;
         out->segment_count++;
@@ -1406,6 +1615,8 @@ mm_journal_status mm_multi_open(mm_multi **out, const mm_journal_config *config,
     m->failover_threshold = options->failover_threshold ? options->failover_threshold : 3u;
     m->skip_waits = options->skip_waits ? options->skip_waits : 3u;
     m->emit_gap_loss = options->emit_gap_loss;
+    m->yield_fn = options->yield_fn;
+    m->yield_ctx = options->yield_ctx;
     m->primary_through = UINT64_MAX;
 
     for (size_t i = 0; i < options->medium_count; i++) {
@@ -1472,13 +1683,13 @@ mm_journal_status mm_multi_open(mm_multi **out, const mm_journal_config *config,
     uint32_t max_boot = (uint32_t)meta_get(m, "boot", 0u);
     for (size_t i = 0; i < m->medium_count; i++) {
         if (!m->media[i].mounted) continue;
-        scan_medium_index(&m->media[i]);
+        scan_medium_index(m, &m->media[i]);
         uint64_t newest = m->media[i].newest_seq;
         if (!newest) continue;
         char path[MULTI_PATH_MAX];
         if (!format_seg_path(path, m->media[i].dir, newest)) continue;
         stream_scan sc;
-        if (!scan_segment_file(path, m->key, m->config.stream.key_len, &sc)) continue;
+        if (!scan_segment_file(m, path, m->key, m->config.stream.key_len, &sc)) continue;
         uint64_t cand_next = sc.records > 0 ? sc.last_seq + 1u : sc.first_seq;
         if (cand_next > m->next_seq) m->next_seq = cand_next;
         if (sc.records > 0 && sc.last_seq > m->high) m->high = sc.last_seq;

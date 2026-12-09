@@ -39,6 +39,26 @@ Multi-medium `.mms` journals (`mm_journal_open_multi`) and buffered journals (`m
 
 * **O(1) stats vs explicit usage scans:** `mm_journal_multi_stats()` reads in-memory per-medium counters with **0** filesystem calls (`opendir`, `stat`, `fopen`) and reports `next_seq`, `high`, `confirmed`, `active_medium`, `primary_failures`, `write_errors`, `retired_segments`, `skipped_seqs`, `segment_count`, and `oldest_seq` (leaving `segment_bytes = 0`). Call `mm_journal_multi_usage(journal, medium_index, &usage)` only when an explicit `opendir`/`readdir` + `stat()` byte-usage report is needed for a mounted medium.
 * **Streaming reads (`mm_journal_reader`):** Initialize a caller-owned, zero-heap `mm_journal_reader` (`72 B`) with `mm_journal_reader_init()`, read consecutive **Sequence numbers** with `mm_journal_reader_read()`, and release the underlying `FILE *` with `mm_journal_reader_close()`. The reader holds one segment file open across sequential reads, transitions transparently across segment rollovers and primary-to-fallback failover boundaries, and preserves `MM_JOURNAL_TOO_SMALL`, `MM_JOURNAL_NOT_FOUND`, and `MM_JOURNAL_UNCERTAIN` semantics. `mm_peer_batch()` and `mm_send_window()` use `mm_journal_reader` automatically.
+* **Bulk cold-seek scanning and cooperative yield callback (`yield_fn`):** Cold segment seeks (such as finding `acked + 1` after a reboot when the in-memory read cursor is empty) and boot/reclaim segment scans parse consecutive record headers from a bounded `4 KiB` buffer stored in `mm_multi` (allocated via `mm_multi_options.allocator`, adding `0 B` to task stacks) instead of issuing per-record `fread` + `fseek` calls. To prevent long scans on flash filesystems (for example LittleFS on an ESP32-S3) from starving lower-priority RTOS tasks or tripping a task watchdog, register an optional `mm_yield_fn yield_fn` and `void *yield_ctx` on `mm_multi_options` (both default to `NULL`, disabled). When configured, any loop that walks records or segment files (cold seeks, `mm_journal_next()`, `mm_journal_delivery_start()`, boot/reclaim CRC scans, segment retirement, and `mm_journal_multi_usage()`) calls `yield_fn(yield_ctx)` at least once every `MM_MULTI_YIELD_RECORDS` (`64`) records or directory entries scanned, or every `MM_MULTI_YIELD_BYTES` (`16 KiB`) read or skipped, whichever comes first. Do not re-enter the same `mm_journal` handle from `yield_fn`. The ESP-IDF port does not install a yield callback by default; wire it in firmware when opening the journal:
+
+```c
+#include "esp_task_wdt.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+static void journal_yield(void *ctx)
+{
+    (void)ctx;
+    (void)esp_task_wdt_reset(); /* If the calling task is subscribed to TWDT. */
+    vTaskDelay(1);              /* Or taskYIELD() when peers share the same priority. */
+}
+
+mm_multi_options opt = {
+    /* ... media, meta, allocator ... */
+    .yield_fn = journal_yield,
+    .yield_ctx = NULL,
+};
+```
 * **Synthesized binary v1 loss records:** A journal stack can synthesize two `MM_KIND_LOSS` record kinds on the wire:
 
 | Loss kind | Trigger | Control option | Behavior when suppressed |

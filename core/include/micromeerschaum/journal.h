@@ -72,8 +72,12 @@ mm_journal_status mm_journal_open_volume_alloc(mm_journal **out, const char *pat
 /* Multi-medium segment-directory journal (e.g. primary SD + fallback flash).
  * Reads stream directly from segment files without a whole-segment RAM cache. */
 #define MM_MULTI_MAX_MEDIA 2u
+/* Cooperative yield bounds for multi-medium scans (records/entries or bytes read). */
+#define MM_MULTI_YIELD_RECORDS 64u
+#define MM_MULTI_YIELD_BYTES   (16u * 1024u)
 
 typedef bool (*mm_free_space_fn)(void *ctx, uint64_t *total_bytes, uint64_t *free_bytes);
+typedef void (*mm_yield_fn)(void *ctx);
 
 typedef struct {
     const char *dir;             /* Mounted segment directory path, or NULL if absent. */
@@ -108,6 +112,8 @@ typedef struct {
                                                  * mm_buffered_options.missed_loss
                                                  * (MM_BUFFERED_LOSS_INHERIT) to gate MM_LOSS_MISSED
                                                  * on buffered ring overflow. */
+    mm_yield_fn yield_fn;                       /* Optional cooperative yield callback during long scans. */
+    void *yield_ctx;                            /* User context passed to yield_fn. */
 } mm_multi_options;
 
 typedef struct {

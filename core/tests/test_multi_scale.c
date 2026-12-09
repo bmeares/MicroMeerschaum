@@ -19,22 +19,37 @@
 #include <time.h>
 #include <unistd.h>
 
-/* GNU linker wrappers (-Wl,--wrap=opendir -Wl,--wrap=stat -Wl,--wrap=fopen)
- * counting host VFS calls made by the journal on a 2,000-segment directory. */
+/* GNU linker wrappers (-Wl,--wrap=opendir,stat,fopen,fread,fseek)
+ * counting host VFS and stdio calls made by the journal. */
 DIR *__real_opendir(const char *name);
 int __real_stat(const char *path, struct stat *buf);
 FILE *__real_fopen(const char *path, const char *mode);
+size_t __real_fread(void *ptr, size_t size, size_t nmemb, FILE *stream);
+int __real_fseek(FILE *stream, long offset, int whence);
 
 DIR *__wrap_opendir(const char *name);
 int __wrap_stat(const char *path, struct stat *buf);
 FILE *__wrap_fopen(const char *path, const char *mode);
+size_t __wrap_fread(void *ptr, size_t size, size_t nmemb, FILE *stream);
+int __wrap_fseek(FILE *stream, long offset, int whence);
 
 typedef struct {
     uint64_t opendir_calls;
     uint64_t stat_calls;
     uint64_t fopen_calls;
     uint64_t fopen_read_calls;
+    uint64_t fread_calls;
+    uint64_t fread_bytes;
+    uint64_t fseek_calls;
 } vfs_counts;
+
+typedef struct {
+    uint64_t calls;
+    uint64_t last_fread_bytes;
+    uint64_t max_bytes_between;
+    uint64_t last_fread_calls;
+    uint64_t max_reads_between;
+} yield_tracker;
 
 static bool g_counting = false;
 static vfs_counts g_counts = {0};
@@ -49,6 +64,36 @@ static vfs_counts vfs_end(void)
 {
     g_counting = false;
     return g_counts;
+}
+
+static void yield_track_begin(yield_tracker *yt)
+{
+    *yt = (yield_tracker){
+        .last_fread_bytes = g_counts.fread_bytes,
+        .last_fread_calls = g_counts.fread_calls,
+    };
+}
+
+static void yield_track_cb(void *ctx)
+{
+    yield_tracker *yt = ctx;
+    yt->calls++;
+    if (g_counting) {
+        uint64_t db = g_counts.fread_bytes - yt->last_fread_bytes;
+        uint64_t dr = g_counts.fread_calls - yt->last_fread_calls;
+        if (db > yt->max_bytes_between) yt->max_bytes_between = db;
+        if (dr > yt->max_reads_between) yt->max_reads_between = dr;
+        yt->last_fread_bytes = g_counts.fread_bytes;
+        yt->last_fread_calls = g_counts.fread_calls;
+    }
+}
+
+static void yield_track_finish(yield_tracker *yt)
+{
+    uint64_t db = g_counts.fread_bytes - yt->last_fread_bytes;
+    uint64_t dr = g_counts.fread_calls - yt->last_fread_calls;
+    if (db > yt->max_bytes_between) yt->max_bytes_between = db;
+    if (dr > yt->max_reads_between) yt->max_reads_between = dr;
 }
 
 DIR *__wrap_opendir(const char *name)
@@ -70,6 +115,22 @@ FILE *__wrap_fopen(const char *path, const char *mode)
         if (mode && mode[0] == 'r') g_counts.fopen_read_calls++;
     }
     return __real_fopen(path, mode);
+}
+
+size_t __wrap_fread(void *ptr, size_t size, size_t nmemb, FILE *stream)
+{
+    size_t got = __real_fread(ptr, size, nmemb, stream);
+    if (g_counting) {
+        g_counts.fread_calls++;
+        g_counts.fread_bytes += (uint64_t)got * (uint64_t)size;
+    }
+    return got;
+}
+
+int __wrap_fseek(FILE *stream, long offset, int whence)
+{
+    if (g_counting) g_counts.fseek_calls++;
+    return __real_fseek(stream, offset, whence);
 }
 
 #define CHECK(cond) do { if (!(cond)) { \
@@ -299,8 +360,10 @@ int main(void)
     int rc = 0;
     char dir[128] = "/tmp/mm-multi-scale-XXXXXX";
     char dest_dir[128] = "";
+    char cold_dir[128] = "";
     mm_journal *j = NULL;
     mm_journal *dest = NULL;
+    mm_journal *cold_j = NULL;
     mm_buffered_journal *bj = NULL;
     uint8_t *batch_buf = NULL;
     uint8_t *rollover_payload = NULL;
@@ -746,6 +809,137 @@ int main(void)
         }
     }
 
+    /* 8) Cold seek over ~11,000 small records (7 B payloads) in one segment:
+     *    proves bulk scanning (fread count O(bytes / buf), near-zero fseek) and
+     *    verifies the cooperative yield callback interval bound. */
+    vfs_counts c_cold_probe = {0}, c_cold_read = {0};
+    yield_tracker yt_cold_probe = {0}, yt_cold_read = {0}, yt_cross_seg = {0};
+    {
+        char cold_tmpl[128] = "/tmp/mm-multi-cold-XXXXXX";
+        CHECK(mkdtemp(cold_tmpl) != NULL);
+        memcpy(cold_dir, cold_tmpl, sizeof cold_dir);
+
+        const char *cold_key = "device\x1fsensor\x1fsmall";
+        mm_journal_config cold_cfg = {
+            .stream = {9002u, 1u, cold_key, strlen(cold_key)},
+            .mode = MM_JOURNAL_ORIGIN,
+            .role = MM_DESTINATION,
+            .issuer = 5460545u,
+            .destination = 5460545u,
+        };
+        const uint32_t total_small = 11000u;
+        const uint32_t tiny_len = 7u;
+        const uint64_t seek_target = 10900u;
+
+        mm_multi_options cold_opt = {
+            .media = {
+                {.dir = cold_dir, .segment_bytes = 512u * 1024u, .expected = true},
+            },
+            .medium_count = 1u,
+            .yield_fn = yield_track_cb,
+            .yield_ctx = &yt_cold_probe,
+        };
+        CHECK(mm_journal_open_multi(&cold_j, &cold_cfg, &cold_opt) == MM_JOURNAL_OK);
+
+        /* Write 11,000 small 7-byte records through the public API in 500-record groups. */
+        uint8_t payloads[500][7];
+        mm_sample rows[500];
+        for (uint32_t base = 0; base < total_small; base += 500u) {
+            uint32_t n = (total_small - base < 500u) ? (total_small - base) : 500u;
+            for (uint32_t i = 0; i < n; i++) {
+                uint64_t seq = (uint64_t)(base + i + 1u);
+                for (size_t b = 0; b < tiny_len; b++)
+                    payloads[i][b] = (uint8_t)((seq * 37u + b * 13u) & 0xFFu);
+                rows[i] = (mm_sample){
+                    .kind = MM_KIND_DATA,
+                    .mono_us = seq * 100u,
+                    .boot = 1u,
+                    .payload = payloads[i],
+                    .len = tiny_len,
+                };
+            }
+            uint64_t first = 0;
+            CHECK(mm_journal_append_group(cold_j, rows, n, &first) == MM_JOURNAL_OK);
+            CHECK(first == (uint64_t)(base + 1u));
+        }
+        mm_multi_stats cst;
+        CHECK(mm_journal_multi_stats(cold_j, &cst));
+        CHECK(cst.segment_count == 1u && cst.high == total_small);
+        mm_journal_close(cold_j);
+        cold_j = NULL;
+
+        /* Reopen cold (simulating reboot) and probe near the end of the segment. */
+        CHECK(mm_journal_open_multi(&cold_j, &cold_cfg, &cold_opt) == MM_JOURNAL_OK);
+        uint64_t found_seq = 0;
+        vfs_begin();
+        yield_track_begin(&yt_cold_probe);
+        mm_journal_status p_st = mm_journal_delivery_start(cold_j, seek_target, &found_seq);
+        yield_track_finish(&yt_cold_probe);
+        c_cold_probe = vfs_end();
+        CHECK(p_st == MM_JOURNAL_OK && found_seq == seek_target);
+        /* 10,900 * 39 B ~= 425 KiB -> ~105 x 4 KiB reads, far below 11,000 per-record calls. */
+        CHECK(c_cold_probe.fread_calls > 0u && c_cold_probe.fread_calls <= 200u);
+        CHECK(c_cold_probe.fseek_calls <= 4u);
+        CHECK(yt_cold_probe.calls >= (seek_target - 1u) / MM_MULTI_YIELD_RECORDS - 1u);
+        CHECK(yt_cold_probe.max_bytes_between <= MM_MULTI_YIELD_BYTES);
+
+        /* Follow the cold probe with sequential reader reads through the end of the segment. */
+        mm_journal_reader cold_r;
+        mm_journal_reader_init(&cold_r, cold_j);
+        for (uint64_t s = seek_target; s <= total_small; s++) {
+            size_t got_len = 0;
+            CHECK(mm_journal_reader_read(&cold_r, s, rec_buf, sizeof rec_buf, &got_len) == MM_JOURNAL_OK);
+            mm_record dec;
+            size_t consumed = 0;
+            CHECK(mm_record_decode(rec_buf, got_len, &dec, &consumed) == MM_OK && consumed == got_len);
+            CHECK(dec.seq == s && dec.len == tiny_len);
+            for (size_t b = 0; b < tiny_len; b++)
+                CHECK(((const uint8_t *)dec.payload)[b] == (uint8_t)((s * 37u + b * 13u) & 0xFFu));
+        }
+        mm_journal_reader_close(&cold_r);
+        mm_journal_close(cold_j);
+        cold_j = NULL;
+
+        /* Reopen cold again and measure direct cold mm_journal_read near the end. */
+        cold_opt.yield_ctx = &yt_cold_read;
+        CHECK(mm_journal_open_multi(&cold_j, &cold_cfg, &cold_opt) == MM_JOURNAL_OK);
+        size_t cold_len = 0;
+        vfs_begin();
+        yield_track_begin(&yt_cold_read);
+        mm_journal_status r_st = mm_journal_read(cold_j, seek_target + 50u,
+                                                 rec_buf, sizeof rec_buf, &cold_len);
+        yield_track_finish(&yt_cold_read);
+        c_cold_read = vfs_end();
+        CHECK(r_st == MM_JOURNAL_OK);
+        CHECK(c_cold_read.fread_calls > 0u && c_cold_read.fread_calls <= 200u);
+        CHECK(c_cold_read.fseek_calls <= 4u);
+        CHECK(yt_cold_read.calls >= (seek_target + 49u) / MM_MULTI_YIELD_RECORDS - 1u);
+        CHECK(yt_cold_read.max_bytes_between <= MM_MULTI_YIELD_BYTES);
+        mm_record dec;
+        size_t consumed = 0;
+        CHECK(mm_record_decode(rec_buf, cold_len, &dec, &consumed) == MM_OK &&
+              dec.seq == seek_target + 50u && dec.len == tiny_len);
+        mm_journal_close(cold_j);
+        cold_j = NULL;
+
+        /* Also verify yield callback fires during probe_next across the 2,000-segment store. */
+        mm_multi_options probe_opt = opt;
+        probe_opt.yield_fn = yield_track_cb;
+        probe_opt.yield_ctx = &yt_cross_seg;
+        mm_journal_close(j);
+        j = NULL;
+        CHECK(mm_journal_open_multi(&j, &cfg, &probe_opt) == MM_JOURNAL_OK);
+        uint64_t next_found = 0;
+        vfs_begin();
+        yield_track_begin(&yt_cross_seg);
+        CHECK(mm_journal_next(j, reader_seg_a_first + 500u, &next_found) == MM_JOURNAL_OK);
+        yield_track_finish(&yt_cross_seg);
+        (void)vfs_end();
+        CHECK(next_found == reader_seg_a_first + 500u);
+        CHECK(yt_cross_seg.calls > 0u);
+        CHECK(yt_cross_seg.max_bytes_between <= MM_MULTI_YIELD_BYTES);
+    }
+
     clock_gettime(CLOCK_MONOTONIC, &t_end);
     printf("test_multi_scale (N=%u segments, %.1f ms):\n"
            "  stats:        opendir=%" PRIu64 " stat=%" PRIu64 " fopen=%" PRIu64 "\n"
@@ -756,7 +950,9 @@ int main(void)
            "  retire 1:     opendir=%" PRIu64 " stat=%" PRIu64 " fopen=%" PRIu64 " fopen_r=%" PRIu64 "\n"
            "  retire 18:    opendir=%" PRIu64 " stat=%" PRIu64 " fopen=%" PRIu64 " (max/roll=%" PRIu64 ") fopen_r=%" PRIu64 "\n"
            "  buf_flush:    opendir=%" PRIu64 " stat=%" PRIu64 " fopen=%" PRIu64 " chunks=%" PRIu64 "\n"
-           "  send_win 2x:  opendir=%" PRIu64 " stat=%" PRIu64 " fopen=%" PRIu64 " records=%" PRIu32 "+%" PRIu32 "\n",
+           "  send_win 2x:  opendir=%" PRIu64 " stat=%" PRIu64 " fopen=%" PRIu64 " records=%" PRIu32 "+%" PRIu32 "\n"
+           "  cold_probe:   fread=%" PRIu64 " fseek=%" PRIu64 " yields=%" PRIu64 " max_b=%" PRIu64 "\n"
+           "  cold_read:    fread=%" PRIu64 " fseek=%" PRIu64 " yields=%" PRIu64 " max_b=%" PRIu64 "\n",
            TOTAL_SEGMENTS, elapsed_ms(t_start, t_end),
            c_stats.opendir_calls, c_stats.stat_calls, c_stats.fopen_calls,
            c_usage.opendir_calls, c_usage.stat_calls, c_usage.fopen_calls, usage.segment_bytes,
@@ -768,16 +964,20 @@ int main(void)
            max_fopen_per_roll, c_retire18.fopen_read_calls,
            c_flush.opendir_calls, c_flush.stat_calls, c_flush.fopen_calls, bst.flushes,
            c_send_win.opendir_calls, c_send_win.stat_calls, c_send_win.fopen_calls,
-           send_ctx.batch_records[0], send_ctx.batch_records[1]);
+           send_ctx.batch_records[0], send_ctx.batch_records[1],
+           c_cold_probe.fread_calls, c_cold_probe.fseek_calls, yt_cold_probe.calls, yt_cold_probe.max_bytes_between,
+           c_cold_read.fread_calls, c_cold_read.fseek_calls, yt_cold_read.calls, yt_cold_read.max_bytes_between);
 
 cleanup:
     g_counting = false;
     mm_buffered_close(bj);
+    mm_journal_close(cold_j);
     mm_journal_close(dest);
     mm_journal_close(j);
     free(ring_buf);
     free(rollover_payload);
     free(batch_buf);
+    cleanup_dir(cold_dir);
     cleanup_dir(dest_dir);
     cleanup_dir(dir);
     return rc;
