@@ -60,6 +60,8 @@ typedef struct {
     uint64_t flushes;
     uint64_t ring_drops;
     uint64_t flush_errors;
+    /* The producer's next seq as of its last mm_buffered_append() return; exact on that thread. */
+    uint64_t producer_next_seq;
 } mm_buffered_stats;
 
 mm_journal_status mm_buffered_open(mm_buffered_journal **out, mm_journal *journal,

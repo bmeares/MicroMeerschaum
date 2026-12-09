@@ -1473,6 +1473,7 @@ static mm_journal_status probe_next(mm_multi *m, uint64_t from, uint64_t *seq_ou
         else { m->skip_waiting_from = from; m->skip_wait_count = 1u; }
         if (m->skip_wait_count < m->skip_waits) return MM_JOURNAL_BUSY;
     }
+    uint32_t held_waits = m->skip_wait_count;
     m->skip_wait_count = 0;
 
     if (allow_evict_emit && m->emit_gap_loss) {
@@ -1489,6 +1490,8 @@ static mm_journal_status probe_next(mm_multi *m, uint64_t from, uint64_t *seq_ou
         }
         if (m->buffered_owner_slot) {
             publish_buffered_evict_req(m, from, lowest - 1u);
+            /* Keep the expired hold-back so the post-flush retry reaches the committed marker. */
+            m->skip_wait_count = held_waits;
             return MM_JOURNAL_BUSY;
         }
         account_skipped_gap(m, from, lowest);
@@ -1666,6 +1669,8 @@ mm_mount_result mm_multi_mount_primary(mm_multi *m, const char *dir, uint64_t ca
     /* Remounting primary can restore previously absent seqs: invalidate any
      * buffered eviction request so idle flush never declares readable seqs lost. */
     clear_buffered_evict_req(m);
+    m->skip_waiting_from = 0u;
+    m->skip_wait_count = 0u;
     m->last_skipped_from = 0u;
     m->last_skipped_to = 0u;
 
@@ -1719,6 +1724,7 @@ void mm_multi_stats_get(const mm_multi *m, mm_multi_stats *out)
         .recovered_tail = m->recovered_tail,
         .high = m->high,
         .primary_failures = m->primary_failures,
+        .eviction_requested = m->buffered_evict_first != 0u,
     };
 }
 

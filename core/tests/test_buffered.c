@@ -1211,6 +1211,60 @@ static int test_buffered_reboot_rederives_gap_without_cold_scan(void)
     return 0;
 }
 
+/* An expired SD hold-back requests the marker; the one retry after the flush must deliver it. */
+static int test_buffered_hold_back_expiry_flush_retry_delivers(void)
+{
+    char fl_dir[128] = "/tmp/mm-buf-hold-fl-XXXXXX";
+    CHECK(mkdtemp(fl_dir));
+    const char *key = "sensor\x1f" "hold\x1f" "loc";
+    mm_journal_config cfg = {
+        .stream = {640, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    mm_multi_options mopt = {
+        .media = {
+            {.dir = NULL, .segment_bytes = 2048, .expected = true},
+            {.dir = fl_dir, .segment_bytes = 2048, .expected = true},
+        },
+        .medium_count = 2,
+        .skip_waits = 3,
+        .initial_floor = 10,
+        .emit_gap_loss = true,
+    };
+    mm_journal *j = NULL;
+    CHECK(mm_journal_open_multi(&j, &cfg, &mopt) == MM_JOURNAL_OK);
+    uint8_t ring[4096];
+    mm_buffered_options bopt = {.ring_buf = ring, .ring_capacity = sizeof ring, .high_water_percent = 90};
+    mm_buffered_journal *bj = NULL;
+    CHECK(mm_buffered_open(&bj, j, &bopt) == MM_JOURNAL_OK);
+    uint8_t payload[16] = {1};
+    bool need_flush = false;
+    for (int i = 0; i < 3; i++)
+        CHECK(mm_buffered_append(bj, MM_KIND_DATA, 100u + (uint64_t)i, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 12u);
+
+    mm_multi_stats st;
+    uint64_t got = 0;
+    for (int i = 0; i < 2; i++) {
+        CHECK(mm_journal_delivery_start(j, 5u, &got) == MM_JOURNAL_BUSY);
+        CHECK(mm_journal_multi_stats(j, &st) && !st.eviction_requested);
+    }
+    CHECK(mm_journal_delivery_start(j, 5u, &got) == MM_JOURNAL_BUSY);
+    CHECK(mm_journal_multi_stats(j, &st) && st.eviction_requested);
+    CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(j) == 13u);
+    CHECK(mm_journal_delivery_start(j, 5u, &got) == MM_JOURNAL_OK && got == 13u);
+
+    mm_buffered_close(bj);
+    mm_journal_close(j);
+    cleanup_test_dir(fl_dir);
+    return 0;
+}
+
 static int test_buffered_idle_producer_eviction_drains(void)
 {
     char sd_dir[128] = "/tmp/mm-buf-idle-sd-XXXXXX";
@@ -1268,8 +1322,12 @@ static int test_buffered_idle_producer_eviction_drains(void)
     CHECK(mm_journal_high(j) == 8u);
 
     uint64_t dstart = 0;
+    mm_multi_stats rst;
+    CHECK(mm_journal_multi_stats(j, &rst) && !rst.eviction_requested);
     CHECK(mm_journal_delivery_start(j, 1u, &dstart) == MM_JOURNAL_BUSY);
+    CHECK(mm_journal_multi_stats(j, &rst) && rst.eviction_requested);
     CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_multi_stats(j, &rst) && !rst.eviction_requested);
     CHECK(mm_journal_high(j) == 9u);
     CHECK(mm_journal_delivery_start(j, 1u, &dstart) == MM_JOURNAL_OK && dstart == 9u);
 
@@ -1285,8 +1343,13 @@ static int test_buffered_idle_producer_eviction_drains(void)
     CHECK(sc.monotone_ok && sr.through == 9u && mm_journal_prefix(dest) == 9u);
 
     /* Producer wakes up later: must get seq 10 (no collision with seq 9!). */
+    mm_buffered_stats pst;
+    mm_buffered_stats_get(bj, &pst);
+    CHECK(pst.producer_next_seq == 9u && pst.appended_records == 8u);
     memset(payload, 0xAA, sizeof payload);
     CHECK(mm_buffered_append(bj, MM_KIND_DATA, 1000u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    mm_buffered_stats_get(bj, &pst);
+    CHECK(pst.producer_next_seq == 11u && pst.appended_records == 9u);
     CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
     CHECK(mm_journal_high(j) == 10u);
 
@@ -1294,6 +1357,8 @@ static int test_buffered_idle_producer_eviction_drains(void)
     CHECK(mm_buffered_raise_floor(bj, 20u) == MM_JOURNAL_OK);
     memset(payload, 0xBB, sizeof payload);
     CHECK(mm_buffered_append(bj, MM_KIND_DATA, 2000u, 1, payload, sizeof payload, &need_flush) == MM_JOURNAL_OK);
+    mm_buffered_stats_get(bj, &pst);
+    CHECK(pst.producer_next_seq == 21u);
     CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
     CHECK(mm_journal_high(j) == 20u);
 
@@ -3125,6 +3190,7 @@ int main(void)
     if (test_buffered_inflight_multichunk_retire_and_probe() != 0) return 1;
     if (test_buffered_reboot_rederives_gap_without_cold_scan() != 0) return 1;
     if (test_buffered_idle_producer_eviction_drains() != 0) return 1;
+    if (test_buffered_hold_back_expiry_flush_retry_delivers() != 0) return 1;
     if (test_bug_a_ejected_cached_marker_both_paths() != 0) return 1;
     if (test_bug_b_remount_no_false_loss() != 0) return 1;
     if (test_threaded_append_vs_idle_flush() != 0) return 1;

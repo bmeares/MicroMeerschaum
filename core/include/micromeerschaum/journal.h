@@ -144,6 +144,7 @@ typedef struct {
     uint32_t recovered_tail;
     uint64_t high;            /* Highest durably committed sequence number. */
     uint32_t primary_failures;/* Consecutive primary write failures toward failover_threshold. */
+    bool eviction_requested;  /* A probe returned BUSY for a marker that mm_buffered_flush() commits. */
 } mm_multi_stats;
 
 typedef enum {
