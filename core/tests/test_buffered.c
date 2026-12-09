@@ -2714,6 +2714,38 @@ static int test_buffered_busy_with_ring_data_single_flush_retry(void)
 /* Round 4 item 1: Deterministic two-thread interleaving pausing between reservation commit
  * attempts while a producer appends, plus remount-vs-append race. Asserts no CONFLICT,
  * no duplicate seq, and no unwritten seq. */
+static bool read_evicted_marker(mm_journal *j, uint64_t seq, uint64_t *first, uint64_t *last)
+{
+    uint8_t buf[256];
+    size_t used = 0, consumed = 0;
+    mm_record r;
+    mm_loss loss;
+    if (mm_journal_read(j, seq, buf, sizeof buf, &used) != MM_JOURNAL_OK) return false;
+    if (mm_record_decode(buf, used, &r, &consumed) != MM_OK || r.kind != MM_KIND_LOSS) return false;
+    if (mm_loss_decode(r.payload, r.len, r.seq, &loss) != MM_OK || loss.kind != MM_LOSS_EVICTED)
+        return false;
+    *first = loss.first;
+    *last = loss.last;
+    return true;
+}
+
+/* Every seq in [from, high] reads back in order; returns how many are [first, last] markers. */
+static int count_evicted_markers(mm_journal *j, uint64_t from, uint64_t high,
+                                 uint64_t first, uint64_t last)
+{
+    int n = 0;
+    for (uint64_t s = from; s <= high; s++) {
+        uint8_t wire[300];
+        size_t used = 0, consumed = 0;
+        mm_record rec;
+        uint64_t f = 0, l = 0;
+        if (mm_journal_read(j, s, wire, sizeof wire, &used) != MM_JOURNAL_OK) return -1;
+        if (mm_record_decode(wire, used, &rec, &consumed) != MM_OK || rec.seq != s) return -1;
+        if (read_evicted_marker(j, s, &f, &l) && f == first && l == last) n++;
+    }
+    return n;
+}
+
 typedef struct {
     mm_buffered_journal *bj;
     pthread_mutex_t mu;
@@ -2868,14 +2900,10 @@ static int test_reservation_retry_vs_producer_append_interleaving(void)
     CHECK(mm_journal_mount_primary(j, sd_dir, cid, NULL, NULL) == MM_MOUNT_JOURNAL);
     CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
     uint64_t high = mm_journal_high(j);
-    CHECK(high >= 7u);
-    for (uint64_t s = 1u; s <= high; s++) {
-        uint8_t wire[300];
-        size_t used = 0, consumed = 0;
-        mm_record rec;
-        CHECK(mm_journal_read(j, s, wire, sizeof wire, &used) == MM_JOURNAL_OK);
-        CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK && rec.seq == s);
-    }
+    CHECK(high == 7u);
+    CHECK(count_evicted_markers(j, 1u, high, 1u, 4u) == 1);
+    uint64_t mf = 0, ml = 0;
+    CHECK(read_evicted_marker(j, 6u, &mf, &ml) && mf == 1u && ml == 4u);
 
     mm_journal_config dcfg = cfg;
     dcfg.mode = MM_JOURNAL_RECEIVER;
@@ -2940,14 +2968,8 @@ static int test_reservation_retry_vs_producer_append_interleaving(void)
         CHECK(mm_buffered_flush(bj) == MM_JOURNAL_OK);
 
         uint64_t h2 = mm_journal_high(j);
-        CHECK(h2 >= 7u);
-        for (uint64_t s = 1u; s <= h2; s++) {
-            uint8_t wire[300];
-            size_t used = 0, consumed = 0;
-            mm_record rec;
-            CHECK(mm_journal_read(j, s, wire, sizeof wire, &used) == MM_JOURNAL_OK);
-            CHECK(mm_record_decode(wire, used, &rec, &consumed) == MM_OK && rec.seq == s);
-        }
+        CHECK(h2 == 7u);
+        CHECK(count_evicted_markers(j, 1u, h2, 1u, 4u) == 1);
 
         mm_buffered_close(bj);
         mm_journal_close(j);
@@ -3266,21 +3288,6 @@ static void close_settle_fixture(settle_fixture *f)
     cleanup_test_dir(f->dir);
 }
 
-static bool read_evicted_marker(mm_journal *j, uint64_t seq, uint64_t *first, uint64_t *last)
-{
-    uint8_t buf[256];
-    size_t used = 0, consumed = 0;
-    mm_record r;
-    mm_loss loss;
-    if (mm_journal_read(j, seq, buf, sizeof buf, &used) != MM_JOURNAL_OK) return false;
-    if (mm_record_decode(buf, used, &r, &consumed) != MM_OK || r.kind != MM_KIND_LOSS) return false;
-    if (mm_loss_decode(r.payload, r.len, r.seq, &loss) != MM_OK || loss.kind != MM_LOSS_EVICTED)
-        return false;
-    *first = loss.first;
-    *last = loss.last;
-    return true;
-}
-
 static int test_settle_narrowed_marker_clears_request(void)
 {
     settle_fixture f;
@@ -3493,6 +3500,79 @@ static int test_settle_failed_commit_keeps_request_until_retry(void)
     return 0;
 }
 
+static int test_claim_failed_commit_then_append_single_marker(void)
+{
+    settle_fixture f;
+    if (open_settle_fixture(&f, 651) != 0) return 1;
+    barrier_ctl bc = {.fail_remaining = 1};
+    mm_journal_set_barrier(f.j, fail_barrier, &bc);
+    CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_IO);
+    CHECK(mm_journal_high(f.j) == 6u);
+
+    uint8_t payload[16] = {7};
+    bool need_flush = false;
+    CHECK(mm_buffered_append(f.bj, MM_KIND_DATA, 700u, 1, payload, sizeof payload,
+                             &need_flush) == MM_JOURNAL_OK);
+    uint64_t first = 0, last = 0;
+    for (int i = 0; i < 3; i++) {
+        CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_OK);
+        CHECK(mm_journal_high(f.j) == 8u);
+        CHECK(!settle_requested(&f));
+    }
+    CHECK(read_evicted_marker(f.j, 7u, &first, &last) && first == 1u && last == 4u);
+    CHECK(count_evicted_markers(f.j, 5u, 8u, 1u, 4u) == 1);
+
+    close_settle_fixture(&f);
+    return 0;
+}
+
+static int test_claim_same_range_republish_after_narrowing_single_markers(void)
+{
+    settle_fixture f;
+    if (open_settle_fixture(&f, 652) != 0) return 1;
+    CHECK(settle_move(f.dir, 1u, false));
+    barrier_ctl bc = {.fail_remaining = 1};
+    mm_journal_set_barrier(f.j, fail_barrier, &bc);
+    CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_IO);
+    CHECK(settle_move(f.dir, 1u, true));
+    if (settle_probe_busy(&f, 1u) != 0) return 1;
+
+    uint8_t payload[16] = {7};
+    bool need_flush = false;
+    CHECK(mm_buffered_append(f.bj, MM_KIND_DATA, 700u, 1, payload, sizeof payload,
+                             &need_flush) == MM_JOURNAL_OK);
+    for (int i = 0; i < 3; i++) CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(f.j) == 9u);
+    CHECK(count_evicted_markers(f.j, 5u, 9u, 3u, 4u) == 1);
+    CHECK(count_evicted_markers(f.j, 5u, 9u, 1u, 4u) == 1);
+    CHECK(!settle_requested(&f));
+
+    close_settle_fixture(&f);
+    return 0;
+}
+
+static int test_claim_vs_producer_race_single_marker(void)
+{
+    for (uint64_t iter = 0; iter < 40u; iter++) {
+        settle_fixture f;
+        if (open_settle_fixture(&f, 700u + iter) != 0) return 1;
+        r4_race_ctx rc = {.bj = f.bj, .go = false, .err = 0};
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, r4_remount_append_thread, &rc) == 0);
+        atomic_store_explicit(&rc.go, true, memory_order_release);
+        CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_OK);
+        CHECK(pthread_join(th, NULL) == 0);
+        CHECK(atomic_load(&rc.err) == 0);
+        for (int i = 0; i < 2; i++) CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_OK);
+
+        CHECK(mm_journal_high(f.j) == 8u);
+        CHECK(count_evicted_markers(f.j, 5u, 8u, 1u, 4u) == 1);
+        CHECK(!settle_requested(&f));
+        close_settle_fixture(&f);
+    }
+    return 0;
+}
+
 int main(void)
 {
     if (test_buffered_visibility_failover_and_lte_limit() != 0) return 1;
@@ -3530,5 +3610,8 @@ int main(void)
     if (test_settle_custody_confirm_clears_request() != 0) return 1;
     if (test_settle_partial_confirm_keeps_request() != 0) return 1;
     if (test_settle_failed_commit_keeps_request_until_retry() != 0) return 1;
+    if (test_claim_failed_commit_then_append_single_marker() != 0) return 1;
+    if (test_claim_same_range_republish_after_narrowing_single_markers() != 0) return 1;
+    if (test_claim_vs_producer_race_single_marker() != 0) return 1;
     return 0;
 }
