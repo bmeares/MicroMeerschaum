@@ -37,6 +37,8 @@ struct mm_buffered_journal {
     _Atomic uint64_t floor_wanted;
     _Atomic uint64_t producer_next_pub;
     _Atomic uint32_t producer_active;
+    _Atomic uint64_t claimed_evict_gen;
+    _Atomic uint64_t claimed_evict_floor;
     uint64_t reserved_evict_seq;
     uint64_t reserved_evict_first;
     uint64_t reserved_evict_last;
@@ -159,6 +161,8 @@ mm_journal_status mm_buffered_open(mm_buffered_journal **out, mm_journal *journa
     atomic_init(&bj->floor_wanted, bj->producer_next_seq);
     atomic_init(&bj->producer_next_pub, bj->producer_next_seq);
     atomic_init(&bj->producer_active, 0u);
+    atomic_init(&bj->claimed_evict_gen, 0u);
+    atomic_init(&bj->claimed_evict_floor, 0u);
 
     *out = bj;
     return MM_JOURNAL_OK;
@@ -181,9 +185,6 @@ static bool push_wire_record(mm_buffered_journal *bj, mm_kind kind, uint64_t mon
     size_t head = atomic_load_explicit(&bj->head, memory_order_relaxed);
     size_t tail = atomic_load_explicit(&bj->tail, memory_order_acquire);
     if (total > ring_free_from(head, tail, bj->cap)) return false;
-
-    uint64_t floor = atomic_load_explicit(&bj->floor_wanted, memory_order_acquire);
-    if (floor > bj->producer_next_seq) bj->producer_next_seq = floor;
 
     uint8_t rh[MM_RECORD_HEADER_SIZE];
     uint32_t b = boot ? boot : bj->default_boot;
@@ -218,8 +219,8 @@ mm_journal_status mm_buffered_append(mm_buffered_journal *bj, mm_kind kind,
         return MM_JOURNAL_INVALID;
 
     atomic_store_explicit(&bj->producer_active, 1u, memory_order_seq_cst);
-    uint64_t init_floor = atomic_load_explicit(&bj->floor_wanted, memory_order_seq_cst);
-    if (init_floor > bj->producer_next_seq) bj->producer_next_seq = init_floor;
+    uint64_t floor = atomic_load_explicit(&bj->floor_wanted, memory_order_seq_cst);
+    if (floor > bj->producer_next_seq) bj->producer_next_seq = floor;
 
     /* Materialize any pending multi-medium eviction range before this record
      * so the buffered producer stays the sole sequence allocator. */
@@ -229,15 +230,17 @@ mm_journal_status mm_buffered_append(mm_buffered_journal *bj, mm_kind kind,
         if (mm_multi_peek_pending_eviction(m, bj->evict_emitted_gen,
                                            &ev_first, &ev_last, &ev_gen)) {
             uint64_t committed = atomic_load_explicit(&bj->committed_high, memory_order_acquire);
-            if (bj->staged_evict_seq > committed &&
-                bj->staged_evict_first == ev_first && bj->staged_evict_last == ev_last) {
+            bool claimed =
+                atomic_load_explicit(&bj->claimed_evict_gen, memory_order_seq_cst) == ev_gen &&
+                floor >= atomic_load_explicit(&bj->claimed_evict_floor, memory_order_seq_cst);
+            if (claimed || (bj->staged_evict_seq > committed &&
+                            bj->staged_evict_first == ev_first &&
+                            bj->staged_evict_last == ev_last)) {
                 bj->evict_emitted_gen = ev_gen;
             } else {
-                uint64_t floor = atomic_load_explicit(&bj->floor_wanted, memory_order_acquire);
-                uint64_t cand_seq = floor > bj->producer_next_seq ? floor : bj->producer_next_seq;
                 uint8_t loss_payload[MM_LOSS_SIZE];
                 mm_loss loss = {MM_LOSS_EVICTED, ev_first, ev_last};
-                if (mm_loss_encode(loss_payload, &loss, cand_seq) == MM_OK &&
+                if (mm_loss_encode(loss_payload, &loss, bj->producer_next_seq) == MM_OK &&
                     push_wire_record(bj, MM_KIND_LOSS, mono_us, boot,
                                      loss_payload, MM_LOSS_SIZE, need_flush)) {
                     bj->evict_emitted_gen = ev_gen;
@@ -254,11 +257,9 @@ mm_journal_status mm_buffered_append(mm_buffered_journal *bj, mm_kind kind,
     if (bj->emit_missed_loss) {
         uint64_t drops = atomic_load_explicit(&bj->pending_drops, memory_order_relaxed);
         if (drops > 0u) {
-            uint64_t floor = atomic_load_explicit(&bj->floor_wanted, memory_order_acquire);
-            uint64_t cand_seq = floor > bj->producer_next_seq ? floor : bj->producer_next_seq;
             uint8_t loss_payload[MM_LOSS_SIZE];
             mm_loss loss = {MM_LOSS_MISSED, drops, 0u};
-            if (mm_loss_encode(loss_payload, &loss, cand_seq) == MM_OK &&
+            if (mm_loss_encode(loss_payload, &loss, bj->producer_next_seq) == MM_OK &&
                 push_wire_record(bj, MM_KIND_LOSS, mono_us, boot, loss_payload, MM_LOSS_SIZE, need_flush)) {
                 atomic_store_explicit(&bj->pending_drops, 0u, memory_order_relaxed);
             }
@@ -412,6 +413,14 @@ static mm_journal_status claim_idle_eviction(mm_buffered_journal *bj, mm_multi *
     if (cand <= ev_last) cand = ev_last + 1u;
     if (cand == UINT64_MAX) return MM_JOURNAL_FULL;
 
+    uint64_t pub_first = 0u, pub_last = 0u, ev_gen = 0u;
+    /* Gens are even when stable, so an odd last_seen_gen always returns the current request. */
+    if (mm_multi_peek_pending_eviction(m, 1u, &pub_first, &pub_last, &ev_gen)) {
+        /* Published before the floor CAS: a producer that observes the CAS skips this
+         * request; an earlier floor snapshot stages its marker at cand instead. */
+        atomic_store_explicit(&bj->claimed_evict_floor, cand + 1u, memory_order_seq_cst);
+        atomic_store_explicit(&bj->claimed_evict_gen, ev_gen, memory_order_seq_cst);
+    }
     /* Reserve cand by raising floor_wanted to cand + 1, and keep cand reserved so it is
      * always committed (or satisfied by a concurrent producer push at cand), never leaked. */
     uint64_t cur = atomic_load_explicit(&bj->floor_wanted, memory_order_seq_cst);
