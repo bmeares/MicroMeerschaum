@@ -318,11 +318,11 @@ static bool meta_erase(mm_multi *m, const char *key)
 
 static void publish_buffered_evict_req(mm_multi *m, uint64_t first, uint64_t last)
 {
+    m->buffered_evict_narrowed_first = first;
+    m->buffered_evict_narrowed_last = last;
     if (m->buffered_evict_first == first && m->buffered_evict_last == last) return;
     m->buffered_evict_first = first;
     m->buffered_evict_last = last;
-    m->buffered_evict_narrowed_first = first;
-    m->buffered_evict_narrowed_last = last;
     uint64_t g = atomic_load_explicit(&m->pending_evict_gen, memory_order_relaxed);
     atomic_store_explicit(&m->pending_evict_gen, g + 1u, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
@@ -1889,6 +1889,20 @@ static bool find_readable_span_at(mm_multi *m, uint64_t target,
         }
     }
     return false;
+}
+
+bool mm_multi_eviction_already_marked(mm_multi *m, uint64_t first, uint64_t last)
+{
+    if (!m || m->last_evict_seq == 0u || first < m->last_evict_first || m->last_evict_last < last)
+        return false;
+    if (!seq_is_readable(m, m->last_evict_seq)) {
+        m->last_evict_seq = 0u;
+        m->last_evict_first = 0u;
+        m->last_evict_last = 0u;
+        return false;
+    }
+    settle_buffered_evict_req(m, m->last_evict_first, m->last_evict_last);
+    return true;
 }
 
 bool mm_multi_narrow_eviction(mm_multi *m, uint64_t *first_io, uint64_t *last_io)

@@ -49,7 +49,10 @@ bool mm_multi_peek_pending_eviction(const mm_multi *m, uint64_t last_seen_gen,
                                     uint64_t *gen_out);
 bool mm_multi_get_pending_eviction(const mm_multi *m, uint64_t *first_out, uint64_t *last_out);
 /* Trim leading and trailing readable seqs from [*first_io, *last_io].
- * Returns false if every seq in the range is now readable. */
+ * Returns false if every seq in the range is now readable. Given the request slot's
+ * range, it records the narrowed range for settling, or clears the slot on false. */
 bool mm_multi_narrow_eviction(mm_multi *m, uint64_t *first_io, uint64_t *last_io);
+/* True if a readable committed marker covers [first, last]; settles the request slot. */
+bool mm_multi_eviction_already_marked(mm_multi *m, uint64_t first, uint64_t last);
 
 #endif

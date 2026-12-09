@@ -392,6 +392,7 @@ static mm_journal_status claim_idle_eviction(mm_buffered_journal *bj, mm_multi *
     uint64_t ev_first = 0u, ev_last = 0u;
     if (!mm_multi_get_pending_eviction(m, &ev_first, &ev_last)) return MM_JOURNAL_OK;
     if (!mm_multi_narrow_eviction(m, &ev_first, &ev_last)) return MM_JOURNAL_OK;
+    if (mm_multi_eviction_already_marked(m, ev_first, ev_last)) return MM_JOURNAL_OK;
 
     if (atomic_load_explicit(&bj->producer_active, memory_order_seq_cst) != 0u)
         return MM_JOURNAL_OK;
