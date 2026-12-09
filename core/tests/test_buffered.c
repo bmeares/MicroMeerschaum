@@ -2711,9 +2711,6 @@ static int test_buffered_busy_with_ring_data_single_flush_retry(void)
     return 0;
 }
 
-/* Round 4 item 1: Deterministic two-thread interleaving pausing between reservation commit
- * attempts while a producer appends, plus remount-vs-append race. Asserts no CONFLICT,
- * no duplicate seq, and no unwritten seq. */
 static bool read_evicted_marker(mm_journal *j, uint64_t seq, uint64_t *first, uint64_t *last)
 {
     uint8_t buf[256];
@@ -2738,14 +2735,19 @@ static int count_evicted_markers(mm_journal *j, uint64_t from, uint64_t high,
         uint8_t wire[300];
         size_t used = 0, consumed = 0;
         mm_record rec;
-        uint64_t f = 0, l = 0;
+        mm_loss loss;
         if (mm_journal_read(j, s, wire, sizeof wire, &used) != MM_JOURNAL_OK) return -1;
         if (mm_record_decode(wire, used, &rec, &consumed) != MM_OK || rec.seq != s) return -1;
-        if (read_evicted_marker(j, s, &f, &l) && f == first && l == last) n++;
+        if (rec.kind == MM_KIND_LOSS && mm_loss_decode(rec.payload, rec.len, rec.seq, &loss) == MM_OK &&
+            loss.kind == MM_LOSS_EVICTED && loss.first == first && loss.last == last)
+            n++;
     }
     return n;
 }
 
+/* Round 4 item 1: Deterministic two-thread interleaving pausing between reservation commit
+ * attempts while a producer appends, plus remount-vs-append race. Asserts no CONFLICT,
+ * no duplicate seq, and no unwritten seq. */
 typedef struct {
     mm_buffered_journal *bj;
     pthread_mutex_t mu;

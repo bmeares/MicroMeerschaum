@@ -414,9 +414,10 @@ static mm_journal_status claim_idle_eviction(mm_buffered_journal *bj, mm_multi *
     if (cand == UINT64_MAX) return MM_JOURNAL_FULL;
 
     uint64_t pub_first = 0u, pub_last = 0u, ev_gen = 0u;
+    /* Gens are even when stable, so an odd last_seen_gen always returns the current request. */
     if (mm_multi_peek_pending_eviction(m, 1u, &pub_first, &pub_last, &ev_gen)) {
-        /* Published before the floor CAS: a producer whose floor snapshot reaches cand + 1
-         * skips this request; an earlier snapshot stages its marker at cand instead. */
+        /* Published before the floor CAS: a producer that observes the CAS skips this
+         * request; an earlier floor snapshot stages its marker at cand instead. */
         atomic_store_explicit(&bj->claimed_evict_floor, cand + 1u, memory_order_seq_cst);
         atomic_store_explicit(&bj->claimed_evict_gen, ev_gen, memory_order_seq_cst);
     }
