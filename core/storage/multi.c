@@ -126,6 +126,9 @@ struct mm_multi {
     /* Buffered owner: one volatile request slot populated only by probe_next(). */
     uint64_t buffered_evict_first;
     uint64_t buffered_evict_last;
+    /* The slot range as last narrowed; a committed marker covering it settles the slot. */
+    uint64_t buffered_evict_narrowed_first;
+    uint64_t buffered_evict_narrowed_last;
     mm_multi **buffered_owner_slot;
     _Atomic uint64_t pending_evict_gen;
     _Atomic uint64_t pending_evict_pub_first;
@@ -315,6 +318,8 @@ static bool meta_erase(mm_multi *m, const char *key)
 
 static void publish_buffered_evict_req(mm_multi *m, uint64_t first, uint64_t last)
 {
+    m->buffered_evict_narrowed_first = first;
+    m->buffered_evict_narrowed_last = last;
     if (m->buffered_evict_first == first && m->buffered_evict_last == last) return;
     m->buffered_evict_first = first;
     m->buffered_evict_last = last;
@@ -330,6 +335,19 @@ static void clear_buffered_evict_req(mm_multi *m)
 {
     if (m->buffered_evict_first == 0u && m->buffered_evict_last == 0u) return;
     publish_buffered_evict_req(m, 0u, 0u);
+}
+
+static void settle_buffered_evict_req(mm_multi *m, uint64_t first, uint64_t last)
+{
+    if (m->buffered_evict_first != 0u &&
+        first <= m->buffered_evict_narrowed_first && m->buffered_evict_narrowed_last <= last)
+        clear_buffered_evict_req(m);
+}
+
+static void settle_confirmed_evict_req(mm_multi *m)
+{
+    if (m->buffered_evict_first != 0u && m->confirmed >= m->buffered_evict_last)
+        clear_buffered_evict_req(m);
 }
 
 static void account_skipped_gap(mm_multi *m, uint64_t from, uint64_t lowest)
@@ -785,11 +803,7 @@ static void scan_committed_evictions(mm_multi *m, const uint8_t *records, size_t
                 m->last_evict_seq = seq;
                 m->last_evict_first = loss.first;
                 m->last_evict_last = loss.last;
-                if (m->buffered_evict_first != 0u &&
-                    loss.first <= m->buffered_evict_first &&
-                    m->buffered_evict_last <= loss.last) {
-                    clear_buffered_evict_req(m);
-                }
+                settle_buffered_evict_req(m, loss.first, loss.last);
             }
         }
         off += total;
@@ -1530,6 +1544,7 @@ mm_journal_status mm_multi_confirm(mm_multi *m, const mm_receipt *receipt)
     if (through <= m->confirmed) return MM_JOURNAL_OK;
     if (!meta_set(m, "acked", through)) return MM_JOURNAL_IO;
     m->confirmed = through;
+    settle_confirmed_evict_req(m);
     return MM_JOURNAL_OK;
 }
 
@@ -1546,6 +1561,7 @@ mm_journal_status mm_multi_confirm_custody(mm_multi *m, uint64_t authenticated_c
     if (through <= m->confirmed) return MM_JOURNAL_OK;
     if (!meta_set(m, "acked", through)) return MM_JOURNAL_IO;
     m->confirmed = through;
+    settle_confirmed_evict_req(m);
     return MM_JOURNAL_OK;
 }
 
@@ -1875,25 +1891,49 @@ static bool find_readable_span_at(mm_multi *m, uint64_t target,
     return false;
 }
 
+bool mm_multi_eviction_already_marked(mm_multi *m, uint64_t first, uint64_t last)
+{
+    if (!m || m->last_evict_seq == 0u || first < m->last_evict_first || m->last_evict_last < last)
+        return false;
+    if (!seq_is_readable(m, m->last_evict_seq)) {
+        m->last_evict_seq = 0u;
+        m->last_evict_first = 0u;
+        m->last_evict_last = 0u;
+        return false;
+    }
+    settle_buffered_evict_req(m, m->last_evict_first, m->last_evict_last);
+    return true;
+}
+
 bool mm_multi_narrow_eviction(mm_multi *m, uint64_t *first_io, uint64_t *last_io)
 {
     if (!m || !first_io || !last_io) return false;
     uint64_t nf = *first_io, nl = *last_io;
     if (!nf || nl < nf) return false;
+    bool is_req = nf == m->buffered_evict_first && nl == m->buffered_evict_last;
 
     uint64_t cached_seg[MM_MULTI_MAX_MEDIA] = {0};
     uint64_t cached_first[MM_MULTI_MAX_MEDIA] = {0};
     uint64_t cached_last[MM_MULTI_MAX_MEDIA] = {0};
     uint64_t sf = 0u, sl = 0u;
-    while (nf <= nl &&
+    bool readable = false;
+    while (!readable && nf <= nl &&
            find_readable_span_at(m, nf, cached_seg, cached_first, cached_last, &sf, &sl)) {
-        if (sl == UINT64_MAX || sl >= nl) return false;
-        nf = sl + 1u;
+        if (sl == UINT64_MAX || sl >= nl) readable = true;
+        else nf = sl + 1u;
     }
-    while (nl >= nf &&
+    while (!readable && nl >= nf &&
            find_readable_span_at(m, nl, cached_seg, cached_first, cached_last, &sf, &sl)) {
-        if (sf <= nf) return false;
-        nl = sf - 1u;
+        if (sf <= nf) readable = true;
+        else nl = sf - 1u;
+    }
+    if (readable) {
+        if (is_req) clear_buffered_evict_req(m);
+        return false;
+    }
+    if (is_req) {
+        m->buffered_evict_narrowed_first = nf;
+        m->buffered_evict_narrowed_last = nl;
     }
     *first_io = nf;
     *last_io = nl;

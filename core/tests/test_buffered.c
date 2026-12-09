@@ -3177,6 +3177,322 @@ static int test_raise_floor_races_reservation(void)
     return 0;
 }
 
+typedef struct {
+    char dir[128];
+    mm_journal *j;
+    mm_buffered_journal *bj;
+    uint8_t ring[4096];
+} settle_fixture;
+
+static void settle_seg_path(char *out, size_t cap, const char *dir, uint64_t first, bool aside)
+{
+    snprintf(out, cap, "%s/%016llx.mms%s", dir, (unsigned long long)first, aside ? ".aside" : "");
+}
+
+static bool settle_move(const char *dir, uint64_t first, bool to_aside)
+{
+    char seg[256], aside[256];
+    settle_seg_path(seg, sizeof seg, dir, first, false);
+    settle_seg_path(aside, sizeof aside, dir, first, true);
+    return to_aside ? rename(seg, aside) == 0 : rename(aside, seg) == 0;
+}
+
+static int settle_probe_busy(settle_fixture *f, uint64_t from)
+{
+    uint64_t got = 0;
+    mm_multi_stats st;
+    CHECK(mm_journal_delivery_start(f->j, from, &got) == MM_JOURNAL_BUSY);
+    CHECK(mm_journal_multi_stats(f->j, &st) && st.eviction_requested);
+    return 0;
+}
+
+static bool settle_requested(settle_fixture *f)
+{
+    mm_multi_stats st;
+    return mm_journal_multi_stats(f->j, &st) && st.eviction_requested;
+}
+
+/* Seqs 1..6 in segments starting at 1, 3 and 5. */
+static int open_settle_journal(settle_fixture *f, uint64_t stream_id)
+{
+    strcpy(f->dir, "/tmp/mm-buf-settle-XXXXXX");
+    CHECK(mkdtemp(f->dir));
+    const char *key = "sensor\x1f" "settle\x1f" "loc";
+    mm_journal_config cfg = {
+        .stream = {stream_id, 1, key, strlen(key)},
+        .mode = MM_JOURNAL_ORIGIN,
+        .role = MM_DESTINATION,
+        .issuer = 5460545,
+        .destination = 5460545,
+    };
+    mm_multi_options mopt = {
+        .media = {{.dir = f->dir, .segment_bytes = 512, .expected = true}},
+        .medium_count = 1,
+        .emit_gap_loss = true,
+    };
+    CHECK(mm_journal_open_multi(&f->j, &cfg, &mopt) == MM_JOURNAL_OK);
+    mm_buffered_options bopt = {.ring_buf = f->ring, .ring_capacity = sizeof f->ring,
+                                .high_water_percent = 90};
+    CHECK(mm_buffered_open(&f->bj, f->j, &bopt) == MM_JOURNAL_OK);
+    uint8_t payload[200];
+    bool need_flush = false;
+    for (uint64_t seg = 0; seg < 3u; seg++) {
+        for (uint64_t k = 0; k < 2u; k++) {
+            uint64_t n = seg * 2u + k + 1u;
+            memset(payload, (uint8_t)n, sizeof payload);
+            CHECK(mm_buffered_append(f->bj, MM_KIND_DATA, n * 100u, 1, payload, sizeof payload,
+                                     &need_flush) == MM_JOURNAL_OK);
+        }
+        CHECK(mm_buffered_flush(f->bj) == MM_JOURNAL_OK);
+    }
+    CHECK(mm_journal_high(f->j) == 6u);
+    return 0;
+}
+
+/* Segments 1 and 3 are moved aside, so a probe from 1 requests [1, 4] and returns BUSY. */
+static int open_settle_fixture(settle_fixture *f, uint64_t stream_id)
+{
+    if (open_settle_journal(f, stream_id) != 0) return 1;
+    CHECK(settle_move(f->dir, 1u, true) && settle_move(f->dir, 3u, true));
+    return settle_probe_busy(f, 1u);
+}
+
+static void close_settle_fixture(settle_fixture *f)
+{
+    (void)settle_move(f->dir, 1u, false);
+    (void)settle_move(f->dir, 3u, false);
+    mm_buffered_close(f->bj);
+    mm_journal_close(f->j);
+    cleanup_test_dir(f->dir);
+}
+
+static bool read_evicted_marker(mm_journal *j, uint64_t seq, uint64_t *first, uint64_t *last)
+{
+    uint8_t buf[256];
+    size_t used = 0, consumed = 0;
+    mm_record r;
+    mm_loss loss;
+    if (mm_journal_read(j, seq, buf, sizeof buf, &used) != MM_JOURNAL_OK) return false;
+    if (mm_record_decode(buf, used, &r, &consumed) != MM_OK || r.kind != MM_KIND_LOSS) return false;
+    if (mm_loss_decode(r.payload, r.len, r.seq, &loss) != MM_OK || loss.kind != MM_LOSS_EVICTED)
+        return false;
+    *first = loss.first;
+    *last = loss.last;
+    return true;
+}
+
+static int test_settle_narrowed_marker_clears_request(void)
+{
+    settle_fixture f;
+    if (open_settle_fixture(&f, 641) != 0) return 1;
+    CHECK(settle_move(f.dir, 3u, false));
+
+    mm_multi_stats st;
+    uint64_t first = 0, last = 0, got = 0;
+    CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(f.j) == 7u);
+    CHECK(read_evicted_marker(f.j, 7u, &first, &last) && first == 1u && last == 2u);
+    CHECK(mm_journal_multi_stats(f.j, &st) && !st.eviction_requested);
+    for (int i = 0; i < 2; i++) {
+        CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_OK);
+        CHECK(mm_journal_high(f.j) == 7u);
+    }
+    CHECK(mm_journal_delivery_start(f.j, 1u, &got) == MM_JOURNAL_OK && got == 7u);
+
+    close_settle_fixture(&f);
+    return 0;
+}
+
+static int test_settle_staged_narrowed_marker_clears_request(void)
+{
+    settle_fixture f;
+    if (open_settle_fixture(&f, 644) != 0) return 1;
+    uint8_t payload[16] = {7};
+    bool need_flush = false;
+    CHECK(mm_buffered_append(f.bj, MM_KIND_DATA, 700u, 1, payload, sizeof payload,
+                             &need_flush) == MM_JOURNAL_OK);
+    CHECK(settle_move(f.dir, 3u, false));
+
+    mm_multi_stats st;
+    uint64_t first = 0, last = 0;
+    CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(f.j) == 8u);
+    CHECK(read_evicted_marker(f.j, 7u, &first, &last) && first == 1u && last == 2u);
+    CHECK(mm_journal_multi_stats(f.j, &st) && !st.eviction_requested);
+    for (int i = 0; i < 2; i++) {
+        CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_OK);
+        CHECK(mm_journal_high(f.j) == 8u);
+    }
+
+    close_settle_fixture(&f);
+    return 0;
+}
+
+static int test_settle_whole_range_readable_clears_request(void)
+{
+    settle_fixture f;
+    if (open_settle_fixture(&f, 642) != 0) return 1;
+    CHECK(settle_move(f.dir, 1u, false) && settle_move(f.dir, 3u, false));
+
+    mm_multi_stats st;
+    uint64_t got = 0;
+    for (int i = 0; i < 3; i++) {
+        CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_OK);
+        CHECK(mm_journal_high(f.j) == 6u);
+        CHECK(mm_journal_multi_stats(f.j, &st) && !st.eviction_requested);
+    }
+    CHECK(mm_journal_delivery_start(f.j, 1u, &got) == MM_JOURNAL_OK && got == 1u);
+
+    close_settle_fixture(&f);
+    return 0;
+}
+
+static int test_settle_confirm_past_request_clears_request(void)
+{
+    settle_fixture f;
+    if (open_settle_fixture(&f, 643) != 0) return 1;
+    const char *key = "sensor\x1f" "settle\x1f" "loc";
+    mm_receipt rcpt = {{643, 1, key, strlen(key)}, MM_DESTINATION, 5460545, 5460545, 4};
+    CHECK(mm_journal_confirm(f.j, &rcpt) == MM_JOURNAL_OK);
+
+    mm_multi_stats st;
+    CHECK(mm_journal_multi_stats(f.j, &st) && !st.eviction_requested);
+    CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(f.j) == 6u);
+
+    close_settle_fixture(&f);
+    return 0;
+}
+
+static int test_settle_republished_request_resets_narrowing(void)
+{
+    settle_fixture f;
+    if (open_settle_fixture(&f, 645) != 0) return 1;
+    CHECK(settle_move(f.dir, 1u, false));
+    barrier_ctl bc = {.fail_remaining = 1};
+    mm_journal_set_barrier(f.j, fail_barrier, &bc);
+    CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_IO);
+    CHECK(mm_journal_high(f.j) == 6u);
+
+    CHECK(settle_move(f.dir, 1u, true));
+    if (settle_probe_busy(&f, 1u) != 0) return 1;
+    uint64_t first = 0, last = 0, got = 0;
+    CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(f.j) == 7u);
+    CHECK(read_evicted_marker(f.j, 7u, &first, &last) && first == 3u && last == 4u);
+    CHECK(settle_requested(&f));
+
+    CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(f.j) == 8u);
+    CHECK(read_evicted_marker(f.j, 8u, &first, &last) && first == 1u && last == 4u);
+    CHECK(!settle_requested(&f));
+    CHECK(mm_journal_delivery_start(f.j, 1u, &got) == MM_JOURNAL_OK && got == 8u);
+
+    close_settle_fixture(&f);
+    return 0;
+}
+
+static int test_settle_request_covered_by_committed_marker_no_duplicate(void)
+{
+    settle_fixture f;
+    if (open_settle_journal(&f, 646) != 0) return 1;
+    CHECK(settle_move(f.dir, 3u, true));
+    if (settle_probe_busy(&f, 3u) != 0) return 1;
+    uint64_t first = 0, last = 0, got = 0;
+    CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(f.j) == 7u);
+    CHECK(read_evicted_marker(f.j, 7u, &first, &last) && first == 3u && last == 4u);
+    CHECK(!settle_requested(&f));
+
+    CHECK(settle_move(f.dir, 1u, true));
+    if (settle_probe_busy(&f, 1u) != 0) return 1;
+    CHECK(settle_move(f.dir, 1u, false));
+    for (int i = 0; i < 3; i++) {
+        CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_OK);
+        CHECK(mm_journal_high(f.j) == 7u);
+        CHECK(!settle_requested(&f));
+    }
+    CHECK(mm_journal_delivery_start(f.j, 1u, &got) == MM_JOURNAL_OK && got == 1u);
+
+    close_settle_fixture(&f);
+    return 0;
+}
+
+static int test_settle_staged_marker_then_wider_request_no_duplicate(void)
+{
+    settle_fixture f;
+    if (open_settle_journal(&f, 647) != 0) return 1;
+    CHECK(settle_move(f.dir, 1u, true));
+    if (settle_probe_busy(&f, 1u) != 0) return 1;
+    uint8_t payload[16] = {7};
+    bool need_flush = false;
+    CHECK(mm_buffered_append(f.bj, MM_KIND_DATA, 700u, 1, payload, sizeof payload,
+                             &need_flush) == MM_JOURNAL_OK);
+    CHECK(settle_move(f.dir, 3u, true));
+    if (settle_probe_busy(&f, 1u) != 0) return 1;
+    CHECK(settle_move(f.dir, 3u, false));
+
+    uint64_t first = 0, last = 0;
+    for (int i = 0; i < 3; i++) {
+        CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_OK);
+        CHECK(mm_journal_high(f.j) == 8u);
+        CHECK(!settle_requested(&f));
+    }
+    CHECK(read_evicted_marker(f.j, 7u, &first, &last) && first == 1u && last == 2u);
+
+    close_settle_fixture(&f);
+    return 0;
+}
+
+static int test_settle_custody_confirm_clears_request(void)
+{
+    settle_fixture f;
+    if (open_settle_fixture(&f, 648) != 0) return 1;
+    const char *key = "sensor\x1f" "settle\x1f" "loc";
+    mm_receipt rcpt = {{648, 1, key, strlen(key)}, MM_CUSTODY, 77u, 5460545, 4};
+    CHECK(mm_journal_confirm_custody(f.j, 77u, &rcpt) == MM_JOURNAL_OK);
+    CHECK(!settle_requested(&f));
+    CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(f.j) == 6u);
+
+    close_settle_fixture(&f);
+    return 0;
+}
+
+static int test_settle_partial_confirm_keeps_request(void)
+{
+    settle_fixture f;
+    if (open_settle_fixture(&f, 649) != 0) return 1;
+    const char *key = "sensor\x1f" "settle\x1f" "loc";
+    mm_receipt rcpt = {{649, 1, key, strlen(key)}, MM_DESTINATION, 5460545, 5460545, 2};
+    CHECK(mm_journal_confirm(f.j, &rcpt) == MM_JOURNAL_OK);
+    CHECK(settle_requested(&f));
+
+    close_settle_fixture(&f);
+    return 0;
+}
+
+static int test_settle_failed_commit_keeps_request_until_retry(void)
+{
+    settle_fixture f;
+    if (open_settle_fixture(&f, 650) != 0) return 1;
+    CHECK(settle_move(f.dir, 3u, false));
+    barrier_ctl bc = {.fail_remaining = 1};
+    mm_journal_set_barrier(f.j, fail_barrier, &bc);
+    CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_IO);
+    CHECK(mm_journal_high(f.j) == 6u);
+    CHECK(settle_requested(&f));
+
+    uint64_t first = 0, last = 0;
+    CHECK(mm_buffered_flush(f.bj) == MM_JOURNAL_OK);
+    CHECK(mm_journal_high(f.j) == 7u);
+    CHECK(read_evicted_marker(f.j, 7u, &first, &last) && first == 1u && last == 2u);
+    CHECK(!settle_requested(&f));
+
+    close_settle_fixture(&f);
+    return 0;
+}
+
 int main(void)
 {
     if (test_buffered_visibility_failover_and_lte_limit() != 0) return 1;
@@ -3204,5 +3520,15 @@ int main(void)
     if (test_reservation_retry_vs_producer_append_interleaving() != 0) return 1;
     if (test_narrow_large_gap_bounded_opens() != 0) return 1;
     if (test_raise_floor_races_reservation() != 0) return 1;
+    if (test_settle_narrowed_marker_clears_request() != 0) return 1;
+    if (test_settle_staged_narrowed_marker_clears_request() != 0) return 1;
+    if (test_settle_whole_range_readable_clears_request() != 0) return 1;
+    if (test_settle_confirm_past_request_clears_request() != 0) return 1;
+    if (test_settle_republished_request_resets_narrowing() != 0) return 1;
+    if (test_settle_request_covered_by_committed_marker_no_duplicate() != 0) return 1;
+    if (test_settle_staged_marker_then_wider_request_no_duplicate() != 0) return 1;
+    if (test_settle_custody_confirm_clears_request() != 0) return 1;
+    if (test_settle_partial_confirm_keeps_request() != 0) return 1;
+    if (test_settle_failed_commit_keeps_request_until_retry() != 0) return 1;
     return 0;
 }
